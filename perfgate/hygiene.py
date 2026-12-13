@@ -1517,6 +1517,15 @@ def _scan_pg006_double_scans(
                         continue
                     between = masked[m1_end:m2_start]
                     between_after_m1 = re.sub(r"^\s*\.await\b", "", between)
+                    # Strip read-only `get_metadata(...).await` calls so an intervening metadata
+                    # probe on a sibling path (e.g. `.git/HEAD`) does not hide a double-stat.
+                    if (not m1_is_fs) and ".await" in between_after_m1:
+                        between_after_m1 = re.sub(
+                            r"get_metadata\s*\([^;]*?\)\s*\.await\b",
+                            "",
+                            between_after_m1,
+                            flags=re.DOTALL,
+                        )
                     if (
                         ".await" in between_after_m1
                         or _PG006_MUTATION_RE.search(between)
