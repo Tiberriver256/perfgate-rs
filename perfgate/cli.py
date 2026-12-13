@@ -316,7 +316,11 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
 
 
 def _cmd_critical_path(args: argparse.Namespace) -> int:
-    res = critical_path.analyze_trace_file(args.trace, fmt=args.format)
+    res = critical_path.analyze_trace_file(
+        args.trace,
+        fmt=args.format,
+        prefer_epem=args.prefer_epem,
+    )
     if args.json or args.json_out:
         _emit_json(res, args.json_out)
     else:
@@ -502,6 +506,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=("auto", "epem", "epem_jsonl", "strace", "chrome_trace", "procmon"),
         default="auto",
+    )
+    p_cp.add_argument(
+        "--prefer-epem",
+        action="store_true",
+        default=False,
+        help="Delegate raw strace/procmon files to epem analyze --emit-jsonl (filesystem/spawn AV subset only; omits non-AV syscalls and cross-thread clone/wait4 edges)",
     )
     p_cp.add_argument("--json", action="store_true")
     p_cp.add_argument("--json-out", default=None)

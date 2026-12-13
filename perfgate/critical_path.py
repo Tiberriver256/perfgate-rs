@@ -4,18 +4,18 @@ ZERO synthetic multipliers, ZERO hardcoded toy DAGs, ZERO linear p95 summation.
 
 Ingests real observed spans from:
   1. `epem` JSONL traces (`epem analyze --emit-jsonl` is the canonical Tier 1
-     upstream trace normalizer; auto-delegated when `epem` is on `PATH` for
-     raw `strace`/`procmon` inputs, and also accepts generic JSONL with
-     `start_ns`/`end_ns`)
-  2. `strace -f -T -tt` or `-ttt` logs (Tier 2 frozen Python fallback when
-     `epem` is absent or exits non-zero; supports `<unfinished ...>` /
-     `<... syscall resumed>` reassembly keyed by `(tid, syscall)`, plus
-     cross-thread happens-before edges from `clone`/`clone3`/`fork`/`vfork`
-     and `wait4`/`waitpid`)
+     AV/IO trace pipeline; pass `--format epem` on pre-emitted JSONL, or pass
+     `--prefer-epem` / `prefer_epem=True` to delegate raw `strace`/`procmon`
+     files to `epem analyze --emit-jsonl` for filesystem/spawn AV subsets)
+  2. `strace -f -T -tt` or `-ttt` logs (Tier 2 frozen best-effort full-syscall
+     DAG parser, used by default for raw `strace` files so non-AV syscalls such
+     as `read`/`write`/`clone`/`clone3`/`wait4` and cross-thread DAG edges are
+     preserved; supports `<unfinished ...>` / `<... syscall resumed>` reassembly
+     keyed by `(tid, syscall)`)
   3. Chrome Trace (`tracing-chrome`) JSON (`traceEvents` with `ph: "X"` or `"B"`/`"E"`)
   4. Windows Process Monitor (`procmon`) CSV exports (`--format procmon`,
-     Tier 2 frozen Python fallback including UTF-8 BOM and 12-hour AM/PM
-     midnight normalization)
+     Tier 2 frozen best-effort parser used by default for raw Procmon CSV,
+     including UTF-8 BOM and 12-hour AM/PM midnight normalization)
 
 Computes:
   - Observed wall-clock makespan across all threads/processes
@@ -49,7 +49,7 @@ SCHEMA_VERSION = "1.0"
 MODELING_CAVEATS: tuple[str, ...] = (
     "Virtual-speedup simulation propagates cross-thread happens-before edges for observed clone/clone3/fork/vfork and wait4/waitpid syscalls; other synchronization primitives (futex, pipes, sockets) are not inferred.",
     "Nested spans on the same thread are decomposed into exclusive (self) time intervals so child spans are never double-counted or dropped.",
-    "Measured makespan reflects observed trace spans only; uninstrumented CPU work between spans is preserved as fixed gaps. `epem analyze --emit-jsonl` is the canonical Tier 1 trace parser (auto-delegated when `epem` is on PATH); the built-in Python strace/procmon parser is a Tier 2 frozen fallback.",
+    "Measured makespan reflects observed trace spans only; uninstrumented CPU work between spans is preserved as fixed gaps. Raw strace/procmon uses the Tier 2 full-syscall DAG parser by default; use `epem analyze --emit-jsonl` (or `--prefer-epem`) for the Tier 1 canonical AV/IO trace pipeline.",
 )
 
 _SPAWN_SYSCALLS = frozenset({"clone", "clone3", "fork", "vfork"})
@@ -444,7 +444,7 @@ def parse_jsonl_trace(lines: list[str]) -> tuple[list[TraceSpan], int]:
 
 
 def _try_parse_via_epem(path: Path) -> tuple[list[TraceSpan], int] | None:
-    """Delegate raw `strace`/`procmon` parsing to canonical `epem analyze --emit-jsonl` when on PATH."""
+    """Delegate raw `strace`/`procmon` parsing to canonical `epem analyze --emit-jsonl` when requested."""
     epem_bin = shutil.which("epem")
     if not epem_bin:
         return None
@@ -476,11 +476,19 @@ def parse_trace_file(
     trace_path: str | Path,
     fmt: str = "auto",
     *,
-    prefer_epem: bool = True,
+    prefer_epem: bool = False,
 ) -> tuple[str, list[TraceSpan], int, str]:
-    """Load spans from a trace file, auto-delegating `strace`/`procmon` to `epem analyze --emit-jsonl`
-    when `epem` is on `PATH` (`parser_backend = "epem_canonical"`), and falling back cleanly to the
-    built-in Tier 2 Python parser (`parser_backend = "python_fallback"`) if `epem` is absent or fails.
+    """Load spans from a trace file.
+
+    - Pre-emitted `epem` JSONL (`fmt="epem"` or auto-detected) records
+      `parser_backend = "epem_canonical"` directly.
+    - Raw `strace`/`procmon` defaults to the built-in full-syscall DAG parser
+      (`parser_backend = "python_fallback"`) so non-AV syscalls (`read`, `write`,
+      `clone`/`clone3`, `wait4`) and cross-thread DAG edges are preserved.
+    - When `prefer_epem=True`, raw `strace`/`procmon` delegates to
+      `epem analyze --emit-jsonl` (`parser_backend = "epem_canonical"`) when
+      `epem` is on `PATH`, falling back cleanly to `"python_fallback"` if `epem`
+      is absent or exits non-zero.
     """
     path = Path(trace_path).resolve()
     if not path.is_file():
@@ -943,7 +951,7 @@ def analyze_trace_file(
     trace_path: str | Path,
     fmt: str = "auto",
     *,
-    prefer_epem: bool = True,
+    prefer_epem: bool = False,
 ) -> dict[str, Any]:
     detected_fmt, spans, skipped, parser_backend = parse_trace_file(
         trace_path, fmt=fmt, prefer_epem=prefer_epem

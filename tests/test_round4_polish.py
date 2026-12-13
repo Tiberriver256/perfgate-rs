@@ -1,4 +1,4 @@
-"""Round-4 surgical polish regression tests."""
+"""Round-4 & Round-5 surgical polish regression tests."""
 
 from __future__ import annotations
 
@@ -99,9 +99,33 @@ pub async fn prod_fn() {
             self.assertIn("gain", err_text)
             self.assertNotIn("Traceback", err_text)
 
-    # --- Expert #10: critical_path canonical epem delegation + python_fallback ---
+    # --- Experts #8 & #10: full-syscall DAG default + explicit --prefer-epem delegation ---
 
-    def test_critical_path_epem_canonical_delegation_and_python_fallback(self) -> None:
+    def test_critical_path_default_preserves_full_syscall_dag_even_when_epem_on_path(self) -> None:
+        strace_text = (
+            "100 1000.000000 clone3({flags=CLONE_VM}, 88) = 200 <0.001000>\n"
+            '200 1000.001000 openat(AT_FDCWD, "/etc/slow.toml", O_RDONLY) = 3 <0.100000>\n'
+            "100 1000.001000 wait4(200, NULL, 0, NULL) = 200 <0.100000>\n"
+            '100 1000.101000 read(3, "ok", 2) = 2 <0.010000>\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "dag_clone3.strace"
+            sp.write_text(strace_text, encoding="utf-8")
+
+            with mock.patch("perfgate.critical_path.shutil.which", return_value="/usr/local/bin/epem"), \
+                 mock.patch("perfgate.critical_path.subprocess.run") as mock_run:
+                fmt, spans, skipped, backend = critical_path.parse_trace_file(sp, fmt="strace")
+                res = critical_path.analyze_trace_file(sp, fmt="strace")
+
+            mock_run.assert_not_called()
+            self.assertEqual(fmt, "strace")
+            self.assertEqual(backend, "python_fallback")
+            self.assertEqual(len(spans), 4)
+            self.assertEqual(skipped, 0)
+            self.assertEqual(res["parser_backend"], "python_fallback")
+            self.assertGreaterEqual(res["cross_thread_sync_edges"], 2)
+
+    def test_critical_path_prefer_epem_delegation_cli_and_fallback(self) -> None:
         strace_text = (
             '100 1000.000000 openat(AT_FDCWD, "/etc/a.toml", O_RDONLY) = 3 <0.020000>\n'
             '100 1000.025000 read(3, "hi", 2) = 2 <0.005000>\n'
@@ -117,33 +141,43 @@ pub async fn prod_fn() {
             sp = Path(td) / "sample.strace"
             sp.write_text(strace_text, encoding="utf-8")
 
-            # 1. Canonical epem delegation succeeds -> parser_backend == "epem_canonical"
             def fake_epem_run(cmd, **kwargs):
                 out_idx = cmd.index("--emit-jsonl") + 1
                 Path(cmd[out_idx]).write_text(epem_jsonl, encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+            # 1. Explicit prefer_epem=True delegates to epem -> parser_backend == "epem_canonical"
             with mock.patch("perfgate.critical_path.shutil.which", return_value="/usr/local/bin/epem"), \
                  mock.patch("perfgate.critical_path.subprocess.run", side_effect=fake_epem_run):
-                res_epem = critical_path.analyze_trace_file(sp, fmt="strace")
+                res_epem = critical_path.analyze_trace_file(sp, fmt="strace", prefer_epem=True)
             self.assertEqual(res_epem["parser_backend"], "epem_canonical")
             self.assertEqual(res_epem["trace_format"], "strace")
             self.assertEqual(res_epem["span_count"], 2)
             self.assertEqual(res_epem["categories"][0]["category"], "fs_open")
 
-            # 2. epem absent -> clean Tier 2 python_fallback
+            # 2. CLI --prefer-epem delegates to epem -> parser_backend == "epem_canonical"
+            out_json = Path(td) / "cli_epem.json"
+            with mock.patch("perfgate.critical_path.shutil.which", return_value="/usr/local/bin/epem"), \
+                 mock.patch("perfgate.critical_path.subprocess.run", side_effect=fake_epem_run):
+                rc = cli.main(["critical-path", str(sp), "--format", "strace", "--prefer-epem", "--json-out", str(out_json)])
+            self.assertEqual(rc, 0)
+            cli_data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(cli_data["parser_backend"], "epem_canonical")
+            self.assertEqual(cli_data["categories"][0]["category"], "fs_open")
+
+            # 3. prefer_epem=True when epem absent -> clean Tier 2 python_fallback
             with mock.patch("perfgate.critical_path.shutil.which", return_value=None):
-                res_fb_absent = critical_path.analyze_trace_file(sp, fmt="strace")
+                res_fb_absent = critical_path.analyze_trace_file(sp, fmt="strace", prefer_epem=True)
             self.assertEqual(res_fb_absent["parser_backend"], "python_fallback")
             self.assertEqual(res_fb_absent["span_count"], 2)
 
-            # 3. epem exits non-zero -> clean Tier 2 python_fallback
+            # 4. prefer_epem=True when epem exits non-zero -> clean Tier 2 python_fallback
             def fake_epem_fail(cmd, **kwargs):
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="parse error")
 
             with mock.patch("perfgate.critical_path.shutil.which", return_value="/usr/local/bin/epem"), \
                  mock.patch("perfgate.critical_path.subprocess.run", side_effect=fake_epem_fail):
-                res_fb_err = critical_path.analyze_trace_file(sp, fmt="strace")
+                res_fb_err = critical_path.analyze_trace_file(sp, fmt="strace", prefer_epem=True)
             self.assertEqual(res_fb_err["parser_backend"], "python_fallback")
             self.assertEqual(res_fb_err["span_count"], 2)
 
