@@ -91,7 +91,7 @@ fn reassigned_ident(mut x: usize) -> usize {
     a + b
 }
 '''
-        res = cache_audit.audit_rust_source(src)
+        res = cache_audit.audit_rust_source(src, include_all_calls=True)
         self.assertEqual(res["schema_version"], "1.0")
         # String literal repeated_call(1) must NOT produce a candidate
         exprs = [c["expression"] for c in res["candidates"]]

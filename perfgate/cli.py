@@ -228,7 +228,11 @@ def _cmd_commute(args: argparse.Namespace) -> int:
 
 
 def _cmd_cache_audit(args: argparse.Namespace) -> int:
-    res = cache_audit.audit_file(args.file)
+    res = cache_audit.audit_file(
+        args.file,
+        include_all_calls=args.include_all_calls,
+        include_tests=args.include_tests,
+    )
     if args.json or args.json_out:
         _emit_json(res, args.json_out)
     else:
@@ -239,7 +243,11 @@ def _cmd_cache_audit(args: argparse.Namespace) -> int:
 def _cmd_fuzz(args: argparse.Namespace) -> int:
     action = args.fuzz_action
     if action == "list-scenarios":
-        payload = {"schema_version": SCHEMA_VERSION, "scenarios": list(fuzzer.ALL_SCENARIOS)}
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "scenarios": list(fuzzer.ALL_SCENARIOS),
+            "aliases": dict(fuzzer.SCENARIO_ALIASES),
+        }
         if args.json:
             _emit_json(payload)
         else:
@@ -255,12 +263,15 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
         )
     if action == "setup":
         cfg = load_config(config_path=args.config, preset=args.preset)
-        params = dict(cfg.fuzzer.scenarios.get(args.scenario, {}))
+        canonical = fuzzer.resolve_scenario_name(args.scenario)
+        params = dict(cfg.fuzzer.scenarios.get(canonical, {}))
         if getattr(args, "sqlite_db_path", None) is not None:
             params["db_path"] = args.sqlite_db_path
         if getattr(args, "sqlite_db_env_var", None) is not None:
             params["db_env_var"] = args.sqlite_db_env_var
-        res = fuzzer.setup_scenario(args.scenario, args.dest, params=params)
+        if getattr(args, "fresh_openssl", False):
+            params["fresh_openssl"] = True
+        res = fuzzer.setup_scenario(canonical, args.dest, params=params)
         if args.json or args.json_out:
             _emit_json(res, args.json_out)
         else:
@@ -284,6 +295,7 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
             artifact_dir=args.artifact_dir,
             sqlite_db_path=args.sqlite_db_path,
             sqlite_db_env_var=args.sqlite_db_env_var,
+            fresh_openssl=getattr(args, "fresh_openssl", False),
             config=cfg,
         )
         if args.sarif:
@@ -359,7 +371,7 @@ def _cmd_select_patches(args: argparse.Namespace) -> int:
         if "infeasibility_explanation" in out:
             expl = out["infeasibility_explanation"]
             print(
-                f"  explain_required({expl['required_ids']}): "
+                f"  explain_required({expl['required_patches']}): "
                 f"feasible={expl['feasible']} core={expl['unsat_core']}"
             )
     return 0
@@ -444,6 +456,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ca.add_argument("file", help="Path to .rs file")
     p_ca.add_argument(
+        "--include-all-calls",
+        action="store_true",
+        default=False,
+        help="Audit all repeated call expressions instead of focusing on I/O, config, git, and async sinks",
+    )
+    p_ca.add_argument(
+        "--include-tests",
+        action="store_true",
+        default=False,
+        help="Include #[cfg(test)] / #[test] functions in cache-audit",
+    )
+    p_ca.add_argument(
         "--all",
         "--verbose",
         dest="show_all",
@@ -471,10 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fz_wal.set_defaults(func=_cmd_fuzz)
 
     p_fz_setup = fz_sub.add_parser("setup", help="Materialize a fuzz fixture directory")
-    p_fz_setup.add_argument("scenario", choices=fuzzer.ALL_SCENARIOS)
+    p_fz_setup.add_argument("scenario", choices=fuzzer.VALID_SCENARIO_CHOICES)
     p_fz_setup.add_argument("dest", help="Destination directory")
     p_fz_setup.add_argument("--sqlite-db-path", default=None, help="Override SQLite DB relative/absolute path for contended_sqlite_wal")
     p_fz_setup.add_argument("--sqlite-db-env-var", default=None, help="Override SQLite DB env var name for contended_sqlite_wal")
+    p_fz_setup.add_argument("--fresh-openssl", action="store_true", default=False, help="Generate a fresh RSA-2048 cert via openssl for proxy_ca_bundle")
     p_fz_setup.add_argument("--config", default=None)
     p_fz_setup.add_argument("--preset", default=None)
     p_fz_setup.add_argument("--json", action="store_true")
@@ -482,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fz_setup.set_defaults(func=_cmd_fuzz)
 
     p_fz_run = fz_sub.add_parser("run", help="Run parameterized command in a fuzz scenario")
-    p_fz_run.add_argument("scenario", choices=fuzzer.ALL_SCENARIOS)
+    p_fz_run.add_argument("scenario", choices=fuzzer.VALID_SCENARIO_CHOICES)
     p_fz_run.add_argument("--cmd", required=False, default=None, help="Command to execute (falls back to fuzzer.default_cmd in config)")
     p_fz_run.add_argument("--runs", type=int, default=3)
     p_fz_run.add_argument("--runner", choices=("direct", "hyperfine", "epem"), default="direct")
@@ -495,6 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fz_run.add_argument("--artifact-dir", default=None, help="Directory to persist epem trace/report artifacts")
     p_fz_run.add_argument("--sqlite-db-path", default=None, help="Override SQLite DB relative/absolute path for contended_sqlite_wal")
     p_fz_run.add_argument("--sqlite-db-env-var", default=None, help="Override SQLite DB env var name for contended_sqlite_wal")
+    p_fz_run.add_argument("--fresh-openssl", action="store_true", default=False, help="Generate a fresh RSA-2048 cert via openssl for proxy_ca_bundle")
     p_fz_run.add_argument("--epem-bin", default="epem")
     p_fz_run.add_argument("--epem-scenario", default=None)
     p_fz_run.add_argument("--baseline", default=None, help="Optional baseline JSON report for delta")

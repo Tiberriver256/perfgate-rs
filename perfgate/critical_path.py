@@ -11,7 +11,8 @@ Ingests real observed spans from:
      DAG parser, used by default for raw `strace` files so non-AV syscalls such
      as `read`/`write`/`clone`/`clone3`/`wait4` and cross-thread DAG edges are
      preserved; supports `<unfinished ...>` / `<... syscall resumed>` reassembly
-     keyed by `(tid, syscall)`)
+     keyed by `(tid, syscall)`, `execve`/`execveat` argv attribution, and
+     process-tree `parent_tid` tracking)
   3. Chrome Trace (`tracing-chrome`) JSON (`traceEvents` with `ph: "X"` or `"B"`/`"E"`)
   4. Windows Process Monitor (`procmon`) CSV exports (`--format procmon`,
      Tier 2 frozen best-effort parser used by default for raw Procmon CSV,
@@ -21,18 +22,19 @@ Computes:
   - Observed wall-clock makespan across all threads/processes
   - Per-thread and per-category active span durations (using an exclusive-time
     interval stack so nested child spans are properly accounted for)
-  - CoZ-style virtual-speedup sensitivity: for each observed category/subsystem,
-    computes the end-to-end makespan reduction when exclusive time in that
-    category is virtually sped up by `s` in `{0.10, 0.25, 0.50, 0.75, 1.00}`,
-    propagating earliest-start shifts across observed `clone`/`fork` -> child ->
-    `wait4`/`waitpid` DAG edges in topological order.
+  - Process-tree `execve` attribution (`threads[].cmdline`, `threads[].parent_tid`,
+    and `makespan_boundary_chain`)
+  - CoZ-style virtual-speedup sensitivity per category AND per `execve`'d
+    subprocess subtree (`subprocesses[]`, speeding up the subprocess and all its
+    descendant TIDs simultaneously to collapse pipe `read`/`wait4`/`pselect6`
+    deadlocks)
 """
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import io
 import json
 from pathlib import Path
@@ -47,13 +49,29 @@ from perfgate import __version__
 SCHEMA_VERSION = "1.0"
 
 MODELING_CAVEATS: tuple[str, ...] = (
-    "Virtual-speedup simulation propagates cross-thread happens-before edges for observed clone/clone3/fork/vfork and wait4/waitpid syscalls; other synchronization primitives (futex, pipes, sockets) are not inferred.",
+    "Virtual-speedup simulation propagates cross-thread happens-before edges for observed clone/clone3/fork/vfork and wait4/waitpid syscalls; subprocess-subtree CoZ counterfactuals additionally collapse overlapping pipe/poll/wait blocking spans during the subprocess lifetime.",
     "Nested spans on the same thread are decomposed into exclusive (self) time intervals so child spans are never double-counted or dropped.",
     "Measured makespan reflects observed trace spans only; uninstrumented CPU work between spans is preserved as fixed gaps. Raw strace/procmon uses the Tier 2 full-syscall DAG parser by default; use `epem analyze --emit-jsonl` (or `--prefer-epem`) for the Tier 1 canonical AV/IO trace pipeline.",
 )
 
 _SPAWN_SYSCALLS = frozenset({"clone", "clone3", "fork", "vfork"})
 _JOIN_SYSCALLS = frozenset({"wait4", "waitpid", "waitid"})
+_EXECVE_SYSCALLS = frozenset({"execve", "execveat"})
+_BLOCKING_WAIT_SYSCALLS = frozenset(
+    {
+        "read",
+        "pselect6",
+        "poll",
+        "ppoll",
+        "epoll_wait",
+        "epoll_pwait",
+        "wait4",
+        "waitpid",
+        "waitid",
+        "futex",
+    }
+)
+_QUOTED_STR_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
 @dataclass(frozen=True)
@@ -66,6 +84,7 @@ class TraceSpan:
     end_ns: int
     sync_kind: str | None = None  # "spawn" | "join" | None
     sync_target_tid: int | None = None
+    cmdline: str | None = None
 
     @property
     def duration_ns(self) -> int:
@@ -152,7 +171,7 @@ _STRACE_COMPLETE_RE = re.compile(
     rf"^{_PID_PAT}\s*({_TS_PAT})\s+([A-Za-z0-9_]+)\((.*?)\)\s*=\s*([^\s<]+).*?<([0-9.]+)>\s*$"
 )
 _STRACE_UNFINISHED_RE = re.compile(
-    rf"^{_PID_PAT}\s*({_TS_PAT})\s+([A-Za-z0-9_]+)\(.*<unfinished\s*\.\.\.>\s*$"
+    rf"^{_PID_PAT}\s*({_TS_PAT})\s+([A-Za-z0-9_]+)\((.*)<unfinished\s*\.\.\.>\s*$"
 )
 _STRACE_RESUMED_RE = re.compile(
     rf"^{_PID_PAT}\s*({_TS_PAT})\s+<\.\.\.\s*([A-Za-z0-9_]+)\s+resumed>.*?=\s*([^\s<]+).*?<([0-9.]+)>\s*$"
@@ -173,13 +192,30 @@ def _extract_sync_edge(syscall: str, ret_token: str, tid: int) -> tuple[str | No
     return "join", ret_tid
 
 
+def _extract_execve_cmdline(args_str: str) -> str | None:
+    """Extract argv command line from an `execve`/`execveat` strace argument string (<=160 chars)."""
+    if not args_str:
+        return None
+    lb = args_str.find("[")
+    if lb != -1:
+        rb = args_str.find("]", lb + 1)
+        argv_part = args_str[lb + 1 : rb] if rb != -1 else args_str[lb + 1 :]
+        toks = _QUOTED_STR_RE.findall(argv_part)
+        if toks:
+            return " ".join(toks)[:160]
+    toks = _QUOTED_STR_RE.findall(args_str)
+    if toks:
+        return toks[0][:160]
+    return None
+
+
 def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
     """Parse `strace -f -T -tt` / `-ttt` lines with `<unfinished ...>` / `resumed` reassembly."""
     spans: list[TraceSpan] = []
     skipped = 0
     day_offset_ns = 0
     prev_tod_ns: int | None = None
-    pending: dict[tuple[int, str], int] = {}
+    pending: dict[tuple[int, str], tuple[int, str]] = {}
 
     for raw in lines:
         s = raw.strip()
@@ -193,9 +229,15 @@ def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
                     m.group(3), day_offset_ns, prev_tod_ns
                 )
                 syscall = m.group(4)
+                args_str = m.group(5)
                 ret_tok = m.group(6)
                 dur_ns = max(0, int(round(float(m.group(7)) * 1_000_000_000)))
                 sync_kind, sync_target = _extract_sync_edge(syscall, ret_tok, tid)
+                cmdline = (
+                    _extract_execve_cmdline(args_str)
+                    if syscall in _EXECVE_SYSCALLS and ret_tok == "0"
+                    else None
+                )
                 spans.append(
                     TraceSpan(
                         name=syscall,
@@ -206,6 +248,7 @@ def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
                         end_ns=start_ns + dur_ns,
                         sync_kind=sync_kind,
                         sync_target_tid=sync_target,
+                        cmdline=cmdline,
                     )
                 )
                 continue
@@ -217,7 +260,7 @@ def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
                     um.group(3), day_offset_ns, prev_tod_ns
                 )
                 syscall = um.group(4)
-                pending[(tid, syscall)] = start_ns
+                pending[(tid, syscall)] = (start_ns, um.group(5))
                 continue
 
             rm = _STRACE_RESUMED_RE.match(s)
@@ -229,9 +272,18 @@ def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
                 syscall = rm.group(4)
                 ret_tok = rm.group(5)
                 dur_ns = max(0, int(round(float(rm.group(6)) * 1_000_000_000)))
-                start_ns = pending.pop((tid, syscall), max(0, resumed_ns - dur_ns))
+                pend_entry = pending.pop((tid, syscall), None)
+                if pend_entry is not None:
+                    start_ns, args_prefix = pend_entry
+                else:
+                    start_ns, args_prefix = max(0, resumed_ns - dur_ns), ""
                 end_ns = max(start_ns + dur_ns, resumed_ns)
                 sync_kind, sync_target = _extract_sync_edge(syscall, ret_tok, tid)
+                cmdline = (
+                    _extract_execve_cmdline(args_prefix)
+                    if syscall in _EXECVE_SYSCALLS and ret_tok == "0"
+                    else None
+                )
                 spans.append(
                     TraceSpan(
                         name=syscall,
@@ -242,6 +294,7 @@ def parse_strace_lines(lines: list[str]) -> tuple[list[TraceSpan], int]:
                         end_ns=end_ns,
                         sync_kind=sync_kind,
                         sync_target_tid=sync_target,
+                        cmdline=cmdline,
                     )
                 )
                 continue
@@ -595,6 +648,19 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _interval_overlap_ns(intervals: list[tuple[int, int]], win_start: int, win_end: int) -> int:
+    total = 0
+    for s, e in intervals:
+        if e <= win_start:
+            continue
+        if s >= win_end:
+            break
+        ov = min(e, win_end) - max(s, win_start)
+        if ov > 0:
+            total += ov
+    return total
+
+
 def _compute_thread_exclusive_times(sorted_spans: list[TraceSpan]) -> tuple[int, dict[str, int]]:
     """Decompose a thread's sorted spans into exclusive (self) time per category via an interval stack."""
     if not sorted_spans:
@@ -639,6 +705,7 @@ class _DagNode:
     orig_end: int
     excl_map: dict[str, int]
     is_join_wait: bool = False
+    wait_intervals: list[tuple[int, int]] = field(default_factory=list)
 
 
 class _SyncDagModel:
@@ -689,8 +756,16 @@ def _build_sync_dag(sorted_by_tid: dict[int, list[TraceSpan]]) -> _SyncDagModel 
         if is_join_wait:
             orig_end = max(s.end_ns for s in seg_spans)
             excl_map: dict[str, int] = {}
+            wait_iv: list[tuple[int, int]] = []
         else:
             orig_end, excl_map = _compute_thread_exclusive_times(seg_spans)
+            wait_iv = _merge_intervals(
+                [
+                    (s.start_ns, s.end_ns)
+                    for s in seg_spans
+                    if s.name in _BLOCKING_WAIT_SYSCALLS and s.end_ns > s.start_ns
+                ]
+            )
         nodes.append(
             _DagNode(
                 node_id=nid,
@@ -699,6 +774,7 @@ def _build_sync_dag(sorted_by_tid: dict[int, list[TraceSpan]]) -> _SyncDagModel 
                 orig_end=orig_end,
                 excl_map=excl_map,
                 is_join_wait=is_join_wait,
+                wait_intervals=wait_iv,
             )
         )
         preds.append([])
@@ -825,6 +901,72 @@ def _simulate_virtual_speedup_precomputed(
     return max(0, max_end - t0)
 
 
+def _simulate_subprocess_speedup(
+    thread_finish_by_tid: dict[int, int],
+    thread_wait_intervals: dict[int, list[tuple[int, int]]],
+    subtree_tids: set[int],
+    sub_start: int,
+    sub_end: int,
+    speedup_fraction: float,
+    t0: int,
+    sync_dag: _SyncDagModel | None = None,
+) -> int:
+    """Virtually speed up an entire subprocess subtree simultaneously, collapsing pipe/wait deadlocks."""
+    sub_wall_ns = max(0, sub_end - sub_start)
+    max_sub_save = int(round(sub_wall_ns * speedup_fraction))
+
+    if sync_dag is not None:
+        end_times: dict[int, int] = {}
+        max_end = t0
+        for nid in sync_dag.topo_order:
+            node = sync_dag.nodes[nid]
+            in_sub = node.tid in subtree_tids
+            if node.is_join_wait:
+                if sync_dag.preds[nid]:
+                    new_end = max(
+                        end_times[p] + (int(round(gap * (1.0 - speedup_fraction))) if (in_sub and sync_dag.nodes[p].tid in subtree_tids) else gap)
+                        for p, gap in sync_dag.preds[nid]
+                    )
+                else:
+                    new_end = node.orig_end
+            elif in_sub:
+                if sync_dag.preds[nid]:
+                    new_start = max(
+                        end_times[p] + (int(round(gap * (1.0 - speedup_fraction))) if sync_dag.nodes[p].tid in subtree_tids else gap)
+                        for p, gap in sync_dag.preds[nid]
+                    )
+                else:
+                    new_start = node.orig_start
+                orig_dur = max(0, node.orig_end - node.orig_start)
+                saved = int(round(orig_dur * speedup_fraction))
+                new_end = new_start + max(0, orig_dur - saved)
+            else:
+                if sync_dag.preds[nid]:
+                    new_start = max(end_times[p] + gap for p, gap in sync_dag.preds[nid])
+                else:
+                    new_start = node.orig_start
+                orig_dur = max(0, node.orig_end - node.orig_start)
+                ov_ns = _interval_overlap_ns(node.wait_intervals, sub_start, sub_end)
+                saved = min(int(round(ov_ns * speedup_fraction)), max_sub_save)
+                new_end = new_start + max(0, orig_dur - saved)
+            end_times[nid] = new_end
+            if new_end > max_end:
+                max_end = new_end
+        return max(0, max_end - t0)
+
+    max_end = t0
+    for tid, t_finish in thread_finish_by_tid.items():
+        if tid in subtree_tids:
+            saved = min(int(round(max(0, t_finish - sub_start) * speedup_fraction)), max_sub_save)
+        else:
+            ov_ns = _interval_overlap_ns(thread_wait_intervals.get(tid, []), sub_start, sub_end)
+            saved = min(int(round(ov_ns * speedup_fraction)), max_sub_save)
+        new_end = t_finish - saved
+        if new_end > max_end:
+            max_end = new_end
+    return max(0, max_end - t0)
+
+
 def analyze_spans(
     spans: list[TraceSpan],
     *,
@@ -835,7 +977,7 @@ def analyze_spans(
     parser_backend: str = "python_fallback",
     epem_fallback_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Analyze observed spans for makespan, concurrency, and CoZ virtual-speedup sensitivity."""
+    """Analyze observed spans for makespan, concurrency, process-tree attribution, and CoZ sensitivity."""
     if not spans:
         empty_res: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -851,6 +993,8 @@ def analyze_spans(
             "thread_count": 0,
             "makespan_ns": 0,
             "makespan_ms": 0.0,
+            "makespan_boundary_chain": [],
+            "subprocesses": [],
             "categories": [],
         }
         if epem_fallback_reason is not None:
@@ -865,17 +1009,28 @@ def analyze_spans(
     cat_total_ns: dict[str, int] = defaultdict(int)
     cat_counts: dict[str, int] = defaultdict(int)
     cat_tids: dict[str, set[int]] = defaultdict(set)
+    tid_cmdline: dict[int, str] = {}
+    parent_of: dict[int, int] = {}
+    children_of: dict[int, set[int]] = defaultdict(set)
 
     for sp in spans:
         spans_by_tid[sp.tid].append(sp)
         cat_total_ns[sp.category] += sp.duration_ns
         cat_counts[sp.category] += 1
         cat_tids[sp.category].add(sp.tid)
+        if sp.cmdline:
+            tid_cmdline[sp.tid] = sp.cmdline
+        if sp.sync_kind == "spawn" and sp.sync_target_tid is not None and sp.sync_target_tid != sp.tid:
+            parent_of.setdefault(sp.sync_target_tid, sp.tid)
+            children_of[sp.tid].add(sp.sync_target_tid)
 
     sorted_by_tid: dict[int, list[TraceSpan]] = {}
     thread_models: list[tuple[int, dict[str, int]]] = []
+    thread_finish_by_tid: dict[int, int] = {}
+    thread_wait_intervals: dict[int, list[tuple[int, int]]] = {}
     cat_exclusive_ns: dict[str, int] = defaultdict(int)
     thread_summaries = []
+    thread_summary_by_tid: dict[int, dict[str, Any]] = {}
     total_active_across_threads_ns = 0
 
     for tid, t_spans in sorted(spans_by_tid.items()):
@@ -883,6 +1038,14 @@ def analyze_spans(
         sorted_by_tid[tid] = ordered
         t_finish, excl_map = _compute_thread_exclusive_times(ordered)
         thread_models.append((t_finish, excl_map))
+        thread_finish_by_tid[tid] = t_finish
+        thread_wait_intervals[tid] = _merge_intervals(
+            [
+                (s.start_ns, s.end_ns)
+                for s in ordered
+                if s.name in _BLOCKING_WAIT_SYSCALLS and s.end_ns > s.start_ns
+            ]
+        )
         for c, ens in excl_map.items():
             cat_exclusive_ns[c] += ens
 
@@ -890,18 +1053,129 @@ def analyze_spans(
         merged = _merge_intervals([(s.start_ns, s.end_ns) for s in ordered])
         active_ns = sum(e - s for s, e in merged)
         total_active_across_threads_ns += active_ns
-        thread_summaries.append(
+        tsum = {
+            "tid": tid,
+            "parent_tid": parent_of.get(tid),
+            "cmdline": tid_cmdline.get(tid),
+            "span_count": len(ordered),
+            "wall_start_offset_ms": round((t_start - t0) / 1e6, 4),
+            "wall_end_offset_ms": round((t_finish - t0) / 1e6, 4),
+            "active_ms": round(active_ns / 1e6, 4),
+            "on_makespan_boundary": t_finish == t_end,
+        }
+        thread_summaries.append(tsum)
+        thread_summary_by_tid[tid] = tsum
+
+    # Build makespan_boundary_chain walking `parent_of` from boundary TID up to root
+    boundary_tids = [t["tid"] for t in thread_summaries if t["on_makespan_boundary"]]
+    makespan_boundary_chain: list[dict[str, Any]] = []
+    if boundary_tids:
+        def _ancestry_depth(t: int) -> int:
+            d = 0
+            cur = t
+            seen: set[int] = set()
+            while cur in parent_of and cur not in seen:
+                seen.add(cur)
+                cur = parent_of[cur]
+                d += 1
+            return d
+
+        boundary_tid = max(
+            boundary_tids,
+            key=lambda t: (1 if t in tid_cmdline else 0, _ancestry_depth(t), -t),
+        )
+        cur_t: int | None = boundary_tid
+        seen_chain: set[int] = set()
+        while cur_t is not None and cur_t not in seen_chain:
+            seen_chain.add(cur_t)
+            tsum = thread_summary_by_tid.get(cur_t)
+            makespan_boundary_chain.append(
+                {
+                    "tid": cur_t,
+                    "parent_tid": parent_of.get(cur_t),
+                    "cmdline": tid_cmdline.get(cur_t),
+                    "wall_start_offset_ms": tsum["wall_start_offset_ms"] if tsum else None,
+                    "wall_end_offset_ms": tsum["wall_end_offset_ms"] if tsum else None,
+                    "active_ms": tsum["active_ms"] if tsum else None,
+                }
+            )
+            cur_t = parent_of.get(cur_t)
+
+    sync_dag = _build_sync_dag(sorted_by_tid)
+
+    # Subprocess-subtree CoZ counterfactuals
+    subprocess_reports: list[dict[str, Any]] = []
+    sub_roots = [tid for tid in sorted(tid_cmdline.keys()) if tid in parent_of and tid in sorted_by_tid]
+    for sub_tid in sub_roots:
+        subtree_tids: set[int] = set()
+        q_sub: deque[int] = deque([sub_tid])
+        while q_sub:
+            u = q_sub.popleft()
+            if u in subtree_tids:
+                continue
+            if u in sorted_by_tid:
+                subtree_tids.add(u)
+            for child in children_of.get(u, ()):
+                if child not in subtree_tids:
+                    q_sub.append(child)
+        if not subtree_tids:
+            continue
+        sub_start = min(sorted_by_tid[t][0].start_ns for t in subtree_tids)
+        sub_end = max(thread_finish_by_tid[t] for t in subtree_tids)
+        sub_wall_ns = max(0, sub_end - sub_start)
+        sub_span_count = sum(len(sorted_by_tid[t]) for t in subtree_tids)
+
+        curve = []
+        for frac in speedup_grid:
+            new_ms_ns = _simulate_subprocess_speedup(
+                thread_finish_by_tid,
+                thread_wait_intervals,
+                subtree_tids,
+                sub_start,
+                sub_end,
+                frac,
+                t0,
+                sync_dag=sync_dag,
+            )
+            saved_ns = max(0, makespan_ns - new_ms_ns)
+            pct = (saved_ns / makespan_ns * 100.0) if makespan_ns > 0 else 0.0
+            curve.append(
+                {
+                    "virtual_speedup": frac,
+                    "simulated_makespan_ms": round(new_ms_ns / 1e6, 4),
+                    "makespan_reduction_ms": round(saved_ns / 1e6, 4),
+                    "makespan_reduction_pct": round(pct, 3),
+                }
+            )
+        at_pt = next((pt for pt in curve if abs(pt["virtual_speedup"] - 0.50) < 1e-9), curve[0])
+        at_100 = next((pt for pt in curve if abs(pt["virtual_speedup"] - 1.00) < 1e-9), curve[-1])
+        denom = at_pt["virtual_speedup"] * 100.0
+        sensitivity_slope = (
+            round(at_pt["makespan_reduction_pct"] / denom, 4)
+            if makespan_ns > 0 and denom > 0
+            else 0.0
+        )
+        subprocess_reports.append(
             {
-                "tid": tid,
-                "span_count": len(ordered),
-                "wall_start_offset_ms": round((t_start - t0) / 1e6, 4),
-                "wall_end_offset_ms": round((t_finish - t0) / 1e6, 4),
-                "active_ms": round(active_ns / 1e6, 4),
-                "on_makespan_boundary": t_finish == t_end,
+                "root_tid": sub_tid,
+                "parent_tid": parent_of.get(sub_tid),
+                "cmdline": tid_cmdline[sub_tid],
+                "subtree_tids": sorted(subtree_tids),
+                "thread_count": len(subtree_tids),
+                "span_count": sub_span_count,
+                "wall_start_offset_ms": round((sub_start - t0) / 1e6, 4),
+                "wall_end_offset_ms": round((sub_end - t0) / 1e6, 4),
+                "wall_span_ms": round(sub_wall_ns / 1e6, 4),
+                "max_recoverable_makespan_ms": at_100["makespan_reduction_ms"],
+                "max_recoverable_makespan_pct": at_100["makespan_reduction_pct"],
+                "coz_sensitivity_slope_at_50pct": sensitivity_slope,
+                "virtual_speedup_curve": curve,
             }
         )
 
-    sync_dag = _build_sync_dag(sorted_by_tid)
+    subprocess_reports.sort(
+        key=lambda s: (-s["max_recoverable_makespan_ms"], -s["wall_span_ms"], s["root_tid"])
+    )
 
     category_reports = []
     for cat in sorted(cat_total_ns.keys()):
@@ -965,6 +1239,8 @@ def analyze_spans(
         "makespan_ns": makespan_ns,
         "makespan_ms": round(makespan_ns / 1e6, 4),
         "observed_concurrency_factor": concurrency_factor,
+        "makespan_boundary_chain": makespan_boundary_chain,
+        "subprocesses": subprocess_reports,
         "threads": thread_summaries,
         "categories": category_reports,
     }
@@ -997,6 +1273,22 @@ def format_human(result: dict[str, Any]) -> str:
         f"perfgate critical-path ({result['trace_format']}): {result['span_count']} spans across "
         f"{result['thread_count']} thread(s), measured makespan = {result['makespan_ms']} ms"
     ]
+    chain = result.get("makespan_boundary_chain") or []
+    if chain:
+        chain_str = " <- ".join(
+            f"tid={c['tid']}" + (f" ({c['cmdline']})" if c.get("cmdline") else "")
+            for c in chain
+        )
+        lines.append(f"  makespan_boundary_chain: {chain_str}")
+    subprocs = result.get("subprocesses") or []
+    if subprocs:
+        lines.append("  top subprocess subtrees:")
+        for sp in subprocs[:5]:
+            lines.append(
+                f"    tid={sp['root_tid']} ({sp['cmdline']}): tids={sp['thread_count']}, "
+                f"wall={sp['wall_span_ms']} ms, max_makespan_reduction={sp['max_recoverable_makespan_ms']} ms "
+                f"({sp['max_recoverable_makespan_pct']}%)"
+            )
     for c in result["categories"][:10]:
         lines.append(
             f"  {c['category']}: spans={c['span_count']}, excl={c.get('exclusive_span_ms', c['cumulative_span_ms'])} ms, "

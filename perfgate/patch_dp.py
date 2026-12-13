@@ -704,6 +704,7 @@ def explain_infeasibility_z3(
 
     solver = z3.Solver()
     solver.set("unsat_core", True)
+    solver.set("core.minimize", True)
     x = [z3.Bool(f"x_{i}") for i in range(n)]
 
     for pid in req_list:

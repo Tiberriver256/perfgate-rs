@@ -12,10 +12,13 @@ ZERO Z3 / ZERO formal-proof theater:
     - Loops / branches (`for`, `while`, `loop`, `if`, `match`)
     - Intervening reassignments (`x = ...`), shadowing `let x = ...`, `&mut`
       borrows, or filesystem/env mutations touching any identifier in `expr`
-    - Unanalyzed cross-function callees between repeated calls or in the target
+    - Unanalyzed cross-function callees between repeated calls
 
-  Only candidates with no detected local syntactic hazard receive
-  `no_local_syntactic_hazard`, always with explicit soundness caveats.
+  By default, skips `#[cfg(test)]` functions/modules, ignores trivial constructors
+  and accessors (`Some`, `Ok`, `Err`, `Vec::new`, `Default::default`, `.clone()`,
+  `.to_string()`, `.as_ref()`, `.iter()`, `.len()`), and targets I/O, config, git,
+  and async sinks (pass `include_all_calls=True` / `--include-all-calls` to audit
+  all call expressions).
 """
 
 from __future__ import annotations
@@ -32,20 +35,25 @@ from perfgate.rust_syntax import (
     AWAIT_RE,
     CALL_RE,
     CONTROL_FLOW_RE,
+    HAS_TREE_SITTER,
     IDENT_RE,
     INTERIOR_MUT_RE,
     KNOWN_PURE_HELPERS,
     MACRO_CALL_RE,
     METHOD_CALL_RE,
     MUT_BORROW_RE,
+    NON_EXEC_ITEM_TYPES,
     RUST_KEYWORDS,
     SOUNDNESS_CAVEATS,
     TRY_OP_RE,
     UNSAFE_RE,
     VERDICT_HAZARD,
     VERDICT_NO_LOCAL_HAZARD,
-    extract_functions_and_statements,
+    _node_has_test_attr,
+    extract_function_blocks,
     reads_and_writes,
+    tree_sitter,
+    tree_sitter_rust,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -59,6 +67,107 @@ _MUTATION_CALL_RE = re.compile(
 _CANDIDATE_CALL_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_:]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\([^;\n]{0,120}\))"
 )
+
+_TRIVIAL_FREE_CALLEES: frozenset[str] = frozenset(
+    {
+        "Some",
+        "Ok",
+        "Err",
+        "Vec::new",
+        "Default::default",
+        "String::new",
+        "String::from",
+        "Box::new",
+        "Arc::new",
+        "PathBuf::from",
+        "HashMap::new",
+        "HashSet::new",
+        "BTreeMap::new",
+        "BTreeSet::new",
+    }
+)
+
+_TRIVIAL_METHODS: frozenset[str] = frozenset(
+    {
+        "clone",
+        "to_string",
+        "as_ref",
+        "iter",
+        "len",
+        "is_empty",
+        "as_str",
+        "as_bytes",
+        "as_path",
+        "as_deref",
+        "into",
+        "to_owned",
+        "to_path_buf",
+        "copied",
+        "cloned",
+        "unwrap",
+        "expect",
+        "ok",
+        "is_some",
+        "is_none",
+        "is_ok",
+        "is_err",
+        "unwrap_or",
+        "unwrap_or_default",
+    }
+)
+
+_TARGET_SINK_RE = re.compile(
+    r"\.await\b"
+    r"|\b(?:std::fs|tokio::fs|fs_err|fs|File|OpenOptions|Command|std::env|env|"
+    r"std::process|tokio::process|which|reqwest|rusqlite|sqlx|tempfile|walkdir|"
+    r"WalkDir|WalkBuilder|serde_json|toml|serde_yaml)::"
+    r"|\.(?:exists|is_file|is_dir|metadata|symlink_metadata|canonicalize|"
+    r"read_to_string|read_dir|read_link|open|status|output|spawn|"
+    r"load|read|fetch|parse|resolve|discover|detect|lookup|query|connect|"
+    r"git_[a-z0-9_]+|config[a-z0-9_]*)\s*\("
+    r"|\b[A-Za-z0-9_:]*?(?:config|git|env|file|path|dir|repo|root|home|cache|"
+    r"store|db|sqlite|load|read|fetch|parse|resolve|discover|detect|lookup|"
+    r"query|connect|open)[A-Za-z0-9_]*\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _is_trivial_call(expr: str) -> bool:
+    """Return True if `expr` is a trivial constructor or accessor call."""
+    # Extract outermost call head before the final balanced `(...)`
+    paren = expr.rfind("(")
+    if paren == -1:
+        return False
+    # Handle nested parens by finding the opening paren matching the trailing `)`
+    if expr.endswith(")"):
+        depth = 0
+        open_idx = -1
+        for i in range(len(expr) - 1, -1, -1):
+            ch = expr[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    open_idx = i
+                    break
+        if open_idx != -1:
+            paren = open_idx
+    head = expr[:paren].strip()
+    if head in _TRIVIAL_FREE_CALLEES:
+        return True
+    if "." in head:
+        method = head.rsplit(".", 1)[-1].strip()
+        # Strip turbofish `::<...>` if present
+        method = method.split("::<", 1)[0].strip()
+        if method in _TRIVIAL_METHODS:
+            return True
+    return False
+
+
+def _is_target_sink(expr: str) -> bool:
+    """Return True if `expr` looks like an I/O, config, git, env, DB, or async sink."""
+    return bool(_TARGET_SINK_RE.search(expr))
 
 
 @dataclass(frozen=True)
@@ -74,31 +183,115 @@ class CacheCandidate:
         return asdict(self)
 
 
-def audit_rust_source(source: str, file_label: str = "<memory>") -> dict[str, Any]:
+def _extract_ts_functions_with_calls(
+    source: str,
+    *,
+    include_tests: bool = False,
+) -> list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str]]]]:
+    """Use tree-sitter-rust to extract `(fn_name, stmts, [(stmt_idx, call_line, expr), ...])`."""
+    lang = tree_sitter.Language(tree_sitter_rust.language())
+    parser = tree_sitter.Parser(lang)
+    src_bytes = source.encode("utf-8")
+    tree = parser.parse(src_bytes)
+    out: list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str]]]] = []
+
+    def _text(node: Any) -> str:
+        return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+    def _collect_calls(node: Any, stmt_idx: int, calls_out: list[tuple[int, int, str]]) -> None:
+        ntype = node.type
+        if ntype in ("attribute_item", "inner_attribute_item", "function_item"):
+            return
+        if ntype in ("call_expression", "method_call_expression"):
+            # Include trailing `.await` if immediately wrapped by an `await_expression`
+            target_node = node
+            if node.parent is not None and node.parent.type == "await_expression":
+                target_node = node.parent
+            raw_expr = " ".join(_text(target_node).strip().split())
+            if raw_expr and len(raw_expr) <= 160:
+                calls_out.append((stmt_idx, target_node.start_point[0] + 1, raw_expr))
+        for ch in node.children:
+            _collect_calls(ch, stmt_idx, calls_out)
+
+    def walk(node: Any, in_test: bool = False) -> None:
+        cur_test = in_test
+        if node.type in ("mod_item", "function_item", "impl_item") and _node_has_test_attr(node, src_bytes):
+            cur_test = True
+        if cur_test and not include_tests:
+            return
+        if node.type == "function_item":
+            name_node = node.child_by_field_name("name")
+            body_node = node.child_by_field_name("body")
+            if name_node is not None and body_node is not None:
+                fn_name = _text(name_node)
+                stmts: list[tuple[int, str]] = []
+                calls: list[tuple[int, int, str]] = []
+                for ch in body_node.children:
+                    if not ch.is_named or ch.type in ("line_comment", "block_comment") or ch.type in NON_EXEC_ITEM_TYPES:
+                        continue
+                    raw = _text(ch).strip()
+                    if raw:
+                        stmt_idx = len(stmts)
+                        stmts.append((ch.start_point[0] + 1, raw))
+                        _collect_calls(ch, stmt_idx, calls)
+                out.append((fn_name, stmts, calls))
+        for ch in node.children:
+            walk(ch, in_test=cur_test)
+
+    walk(tree.root_node, in_test=False)
+    return out
+
+
+def audit_rust_source(
+    source: str,
+    file_label: str = "<memory>",
+    *,
+    include_all_calls: bool = False,
+    include_tests: bool = False,
+) -> dict[str, Any]:
     """Audit repeated call expressions in Rust functions for caching hazards."""
     candidates: list[CacheCandidate] = []
 
-    for fn_name, stmts in extract_functions_and_statements(source):
-        expr_occurrences: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    if HAS_TREE_SITTER:
+        fn_entries = _extract_ts_functions_with_calls(source, include_tests=include_tests)
+    else:
+        fn_entries = []
+        for blk in extract_function_blocks(source):
+            if blk.is_test and not include_tests:
+                continue
+            stmts = [(s.line, s.text) for s in blk.statements]
+            calls: list[tuple[int, int, str]] = []
+            for idx, (ln, stmt) in enumerate(stmts):
+                stmt_masked = mask_rust_comments_and_strings(stmt)
+                for m in _CANDIDATE_CALL_RE.finditer(stmt_masked):
+                    raw_expr = " ".join(stmt[m.start() : m.end()].split())
+                    call_ln = ln + stmt.count("\n", 0, m.start())
+                    calls.append((idx, call_ln, raw_expr))
+            fn_entries.append((blk.name, stmts, calls))
 
-        for idx, (ln, stmt) in enumerate(stmts):
-            stmt_masked = mask_rust_comments_and_strings(stmt)
-            for m in _CANDIDATE_CALL_RE.finditer(stmt_masked):
-                raw_expr = stmt[m.start() : m.end()]
-                expr = " ".join(raw_expr.split())
-                expr_occurrences[expr].append((idx, ln, stmt))
+    for fn_name, stmts, calls in fn_entries:
+        if not calls:
+            continue
+
+        # Pre-compute masked statements and per-statement writes ONCE per function (O(S), not O(C*S))
+        masked_stmts = [mask_rust_comments_and_strings(s) for _, s in stmts]
+        stmt_writes = [reads_and_writes(s)[1] for _, s in stmts]
+
+        expr_occurrences: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for stmt_idx, call_ln, expr in calls:
+            if _is_trivial_call(expr):
+                continue
+            if not include_all_calls and not _is_target_sink(expr):
+                continue
+            expr_occurrences[expr].append((stmt_idx, call_ln))
 
         for expr, occs in sorted(expr_occurrences.items()):
             if len(occs) < 2:
                 continue
             first_idx = occs[0][0]
             last_idx = occs[-1][0]
-            span_stmts = [stmts[i][1] for i in range(first_idx, last_idx + 1)]
-            intervening_stmts = [stmts[i][1] for i in range(first_idx + 1, last_idx)]
-            span_masked = "\n".join(mask_rust_comments_and_strings(s) for s in span_stmts)
-            intervening_masked = "\n".join(
-                mask_rust_comments_and_strings(s) for s in intervening_stmts
-            )
+            span_masked = "\n".join(masked_stmts[first_idx : last_idx + 1])
+            intervening_masked = "\n".join(masked_stmts[first_idx + 1 : last_idx])
 
             hazards: list[str] = []
             if TRY_OP_RE.search(span_masked):
@@ -135,9 +328,8 @@ def audit_rust_source(source: str, file_label: str = "<memory>") -> dict[str, An
                 tok for tok in IDENT_RE.findall(expr_masked) if tok not in RUST_KEYWORDS
             }
             intervening_writes: set[str] = set()
-            for iv_stmt in intervening_stmts:
-                _, w = reads_and_writes(iv_stmt)
-                intervening_writes.update(w)
+            for iv_idx in range(first_idx + 1, last_idx):
+                intervening_writes.update(stmt_writes[iv_idx])
             mutated_inputs = sorted(expr_idents & intervening_writes)
             if mutated_inputs:
                 hazards.append(
@@ -159,20 +351,21 @@ def audit_rust_source(source: str, file_label: str = "<memory>") -> dict[str, An
                     f"unanalyzed_intervening_callees: {', '.join(sorted(intervening_callees)[:5])}"
                 )
 
-            # Check if the repeated expression itself calls an unanalyzed external function
-            expr_callees: set[str] = set()
-            for cm in CALL_RE.finditer(expr_masked):
-                c = cm.group(1)
-                if c not in KNOWN_PURE_HELPERS and c.split("::")[-1] not in KNOWN_PURE_HELPERS and c not in RUST_KEYWORDS:
-                    expr_callees.add(c)
-            for mm in METHOD_CALL_RE.finditer(expr_masked):
-                mname = mm.group(1)
-                if mname not in KNOWN_PURE_HELPERS:
-                    expr_callees.add(f".{mname}")
-            if expr_callees:
-                hazards.append(
-                    f"unanalyzed_target_callee: cannot verify purity/idempotence of {', '.join(sorted(expr_callees)[:4])}"
-                )
+            # Do NOT disqualify recognized target sinks with `unanalyzed_target_callee`
+            if not _is_target_sink(expr):
+                expr_callees: set[str] = set()
+                for cm in CALL_RE.finditer(expr_masked):
+                    c = cm.group(1)
+                    if c not in KNOWN_PURE_HELPERS and c.split("::")[-1] not in KNOWN_PURE_HELPERS and c not in RUST_KEYWORDS:
+                        expr_callees.add(c)
+                for mm in METHOD_CALL_RE.finditer(expr_masked):
+                    mname = mm.group(1)
+                    if mname not in KNOWN_PURE_HELPERS:
+                        expr_callees.add(f".{mname}")
+                if expr_callees:
+                    hazards.append(
+                        f"unanalyzed_target_callee: cannot verify purity/idempotence of {', '.join(sorted(expr_callees)[:4])}"
+                    )
 
             verdict = VERDICT_HAZARD if hazards else VERDICT_NO_LOCAL_HAZARD
             candidates.append(
@@ -180,7 +373,7 @@ def audit_rust_source(source: str, file_label: str = "<memory>") -> dict[str, An
                     function=fn_name,
                     file=file_label,
                     expression=expr,
-                    occurrence_lines=[ln for _, ln, _ in occs],
+                    occurrence_lines=[ln for _, ln in occs],
                     verdict=verdict,
                     hazards=hazards,
                 )
@@ -206,12 +399,22 @@ def audit_rust_source(source: str, file_label: str = "<memory>") -> dict[str, An
     }
 
 
-def audit_file(file_path: str | Path) -> dict[str, Any]:
+def audit_file(
+    file_path: str | Path,
+    *,
+    include_all_calls: bool = False,
+    include_tests: bool = False,
+) -> dict[str, Any]:
     path = Path(file_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Rust source file not found: {file_path}")
     source = path.read_text(encoding="utf-8", errors="replace")
-    return audit_rust_source(source, str(path))
+    return audit_rust_source(
+        source,
+        str(path),
+        include_all_calls=include_all_calls,
+        include_tests=include_tests,
+    )
 
 
 def format_human(result: dict[str, Any], *, show_all: bool = False) -> str:

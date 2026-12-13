@@ -17,20 +17,36 @@ import fnmatch
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tomllib
 from typing import Any
 
 from perfgate import __version__
+from perfgate.cfg_smt import (
+    APPLE_TARGET_OS,
+    CfgAll,
+    CfgAny,
+    CfgAtom,
+    CfgFalse,
+    CfgKeyValue,
+    CfgNode,
+    CfgNot,
+    CfgTrue,
+    KNOWN_TARGET_OS,
+    UNIX_TARGET_OS,
+    parse_cfg_expr,
+)
 from perfgate.config import PerfGateConfig, load_config
 
 SCHEMA_VERSION = "1.0"
 
 
 def _default_enabled_optional_deps(features: dict[str, list[str]] | None) -> set[str]:
-    """Return dependency names transitively activated by the `default` feature."""
+    """Return dependency names transitively activated by the `default` feature.
+
+    Weak dependency features (`dep?/feat`) do NOT activate optional `dep`.
+    """
     if not features or "default" not in features:
         return set()
     enabled: set[str] = set()
@@ -45,8 +61,11 @@ def _default_enabled_optional_deps(features: dict[str, list[str]] | None) -> set
             s = str(item)
             if s.startswith("dep:"):
                 enabled.add(s[4:])
+            elif "?/" in s:
+                # Weak dependency feature (`dep?/feat`) never activates optional `dep`.
+                continue
             elif "/" in s:
-                dep_part = s.split("/", 1)[0].rstrip("?")
+                dep_part = s.split("/", 1)[0]
                 enabled.add(dep_part)
             else:
                 enabled.add(s)
@@ -55,8 +74,131 @@ def _default_enabled_optional_deps(features: dict[str, list[str]] | None) -> set
     return enabled
 
 
+def _target_triple_props(triple: str) -> dict[str, Any]:
+    """Derive Rust `cfg(...)` target properties from a target triple string."""
+    rt = triple.strip().lower()
+    parts = [p for p in rt.split("-") if p]
+
+    # Architecture
+    raw_arch = parts[0] if parts else ""
+    if raw_arch in ("i386", "i586", "i686"):
+        target_arch = "x86"
+    elif raw_arch == "arm64":
+        target_arch = "aarch64"
+    else:
+        target_arch = raw_arch
+
+    # OS
+    target_os = ""
+    if "windows" in rt:
+        target_os = "windows"
+    elif "darwin" in rt or "macos" in rt:
+        target_os = "macos"
+    elif "tvos" in rt:
+        target_os = "tvos"
+    elif "watchos" in rt:
+        target_os = "watchos"
+    elif "visionos" in rt:
+        target_os = "visionos"
+    elif "ios" in parts:
+        target_os = "ios"
+    elif "android" in rt:
+        target_os = "android"
+    elif "linux" in rt:
+        target_os = "linux"
+    else:
+        for known_os in KNOWN_TARGET_OS:
+            if known_os in parts:
+                target_os = known_os
+                break
+
+    # Family
+    families: set[str] = set()
+    if target_os == "windows":
+        families.add("windows")
+    elif target_os in UNIX_TARGET_OS or "unix" in parts:
+        families.add("unix")
+    if "wasm" in rt:
+        families.add("wasm")
+
+    # Vendor
+    if target_os in APPLE_TARGET_OS or "apple" in parts or "darwin" in rt:
+        target_vendor = "apple"
+    elif "pc" in parts:
+        target_vendor = "pc"
+    elif "sun" in parts:
+        target_vendor = "sun"
+    elif "uwp" in parts:
+        target_vendor = "uwp"
+    elif "fortanix" in parts:
+        target_vendor = "fortanix"
+    else:
+        target_vendor = "unknown"
+
+    # Env
+    if "msvc" in parts:
+        target_env = "msvc"
+    elif "musl" in parts or "musleabi" in rt or "musleabihf" in rt:
+        target_env = "musl"
+    elif "gnu" in parts or "gnueabi" in rt or "gnueabihf" in rt or "gnuabi64" in rt:
+        target_env = "gnu"
+    elif "sgx" in parts:
+        target_env = "sgx"
+    elif "uclibc" in parts:
+        target_env = "uclibc"
+    elif "ohos" in parts:
+        target_env = "ohos"
+    elif "newlib" in parts:
+        target_env = "newlib"
+    else:
+        target_env = ""
+
+    return {
+        "triple": rt,
+        "target_os": target_os,
+        "target_family": families,
+        "target_arch": target_arch,
+        "target_vendor": target_vendor,
+        "target_env": target_env,
+        "unix": "unix" in families,
+        "windows": "windows" in families,
+    }
+
+
+def _eval_cfg_node(node: CfgNode, props: dict[str, Any]) -> bool:
+    if isinstance(node, CfgTrue):
+        return True
+    if isinstance(node, CfgFalse):
+        return False
+    if isinstance(node, CfgNot):
+        return not _eval_cfg_node(node.child, props)
+    if isinstance(node, CfgAll):
+        return all(_eval_cfg_node(c, props) for c in node.children)
+    if isinstance(node, CfgAny):
+        return any(_eval_cfg_node(c, props) for c in node.children)
+    if isinstance(node, CfgAtom):
+        if node.name == "unix":
+            return bool(props["unix"])
+        if node.name == "windows":
+            return bool(props["windows"])
+        return False
+    if isinstance(node, CfgKeyValue):
+        if node.key == "target_os":
+            return node.value == props["target_os"]
+        if node.key == "target_family":
+            return node.value in props["target_family"]
+        if node.key == "target_arch":
+            return node.value == props["target_arch"]
+        if node.key == "target_vendor":
+            return node.value == props["target_vendor"]
+        if node.key == "target_env":
+            return node.value == props["target_env"]
+        return False
+    return False
+
+
 def _target_matches(dep_target: str | None, requested_target: str | None) -> bool:
-    """Return True if a dependency's `target` cfg matches `requested_target`."""
+    """Return True if a dependency's `target` cfg or triple matches `requested_target`."""
     if not dep_target:
         return True
     if not requested_target:
@@ -65,23 +207,12 @@ def _target_matches(dep_target: str | None, requested_target: str | None) -> boo
     rt = requested_target.strip().lower()
     if dt.lower() == rt:
         return True
-    is_win = "windows" in rt
-    is_linux = "linux" in rt
-    is_mac = "darwin" in rt or "macos" in rt or "apple" in rt
-    is_unix = is_linux or is_mac or "bsd" in rt or "unix" in rt
-    if re.search(r'\bnot\s*\(\s*(?:windows|target_os\s*=\s*"windows")\s*\)', dt):
-        return not is_win
-    if re.search(r'\bnot\s*\(\s*(?:unix|target_family\s*=\s*"unix")\s*\)', dt):
-        return not is_unix
-    if re.search(r'(?:\bwindows\b|target_os\s*=\s*"windows")', dt):
-        return is_win
-    if re.search(r'(?:\bunix\b|target_family\s*=\s*"unix")', dt):
-        return is_unix
-    if re.search(r'target_os\s*=\s*"linux"', dt):
-        return is_linux
-    if re.search(r'target_os\s*=\s*"macos"', dt):
-        return is_mac
-    return rt in dt.lower()
+    if dt.startswith("cfg(") and dt.endswith(")"):
+        inner = dt[4:-1].strip()
+        ast = parse_cfg_expr(inner)
+        props = _target_triple_props(rt)
+        return _eval_cfg_node(ast, props)
+    return False
 
 
 def _detect_installed_rustup_env() -> dict[str, str] | None:
@@ -228,6 +359,7 @@ def _resolve_via_tomllib(repo_root: Path) -> dict[str, Any]:
     ws_section = root_data.get("workspace", {}) or {}
     ws_members = ws_section.get("members", []) or []
     ws_exclude = [str(e).strip("/") for e in (ws_section.get("exclude", []) or [])]
+    ws_deps = ws_section.get("dependencies") or {}
 
     def _is_excluded(rel_dir: str) -> bool:
         norm = rel_dir.replace("\\", "/").strip("/")
@@ -238,6 +370,8 @@ def _resolve_via_tomllib(repo_root: Path) -> dict[str, Any]:
 
     member_manifests: list[Path] = []
     seen_manifests: set[Path] = set()
+    resolved_root = repo_root.resolve()
+
     if ws_members:
         for pat in ws_members:
             if "*" in pat or "?" in pat:
@@ -258,6 +392,27 @@ def _resolve_via_tomllib(repo_root: Path) -> dict[str, Any]:
                 if m.is_file() and m not in seen_manifests:
                     seen_manifests.add(m)
                     member_manifests.append(m)
+
+    # Discover implicit workspace members from `[workspace.dependencies]` `path = "..."` entries
+    if isinstance(ws_deps, dict):
+        for spec in ws_deps.values():
+            if not isinstance(spec, dict):
+                continue
+            rel_path = spec.get("path")
+            if not isinstance(rel_path, str) or not rel_path.strip():
+                continue
+            m = (repo_root / rel_path.strip() / "Cargo.toml").resolve()
+            if not m.is_file() or m in seen_manifests:
+                continue
+            try:
+                rel_dir = str(m.parent.relative_to(resolved_root))
+            except ValueError:
+                rel_dir = rel_path.strip()
+            if _is_excluded(rel_dir):
+                continue
+            seen_manifests.add(m)
+            member_manifests.append(m)
+
     if "package" in root_data and root_manifest.resolve() not in seen_manifests:
         member_manifests.insert(0, root_manifest.resolve())
 
@@ -304,6 +459,11 @@ def _resolve_via_tomllib(repo_root: Path) -> dict[str, Any]:
                 if "package" in spec:
                     pkg_name = str(spec["package"])
                     rename = alias
+                elif spec.get("workspace") and isinstance(ws_deps, dict):
+                    ws_spec = ws_deps.get(alias)
+                    if isinstance(ws_spec, dict) and "package" in ws_spec:
+                        pkg_name = str(ws_spec["package"])
+                        rename = alias
                 optional = bool(spec.get("optional", False))
             if pkg_name in ws_names:
                 out.append(
@@ -343,7 +503,7 @@ def _resolve_via_tomllib(repo_root: Path) -> dict[str, Any]:
 
     return {
         "resolver": "tomllib_fallback",
-        "workspace_root": str(repo_root.resolve()),
+        "workspace_root": str(resolved_root),
         "crates": crates,
     }
 

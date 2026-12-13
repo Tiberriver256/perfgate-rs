@@ -1,14 +1,14 @@
 """Declarative TOML-driven adversarial startup environment fuzzer.
 
 Supported scenarios:
-  - `large_tree`: Deep/wide directory tree with realistic config/source files
-  - `deep_git_worktree`: Git repository with nested worktrees and many commits/files
-  - `proxy_ca_bundle`: Valid self-signed X.509 PEM CA bundle + `SSL_CERT_FILE` env var
+  - `large_tree` (alias: `large_skills_tree`): Deep/wide directory tree with realistic config/source files
+  - `deep_git_worktree`: Git repository with nested worktrees and deterministic commits/files
+  - `proxy_ca_bundle` (alias: `enterprise_proxy_ca`): Valid self-signed X.509 PEM CA bundle + `SSL_CERT_FILE` env var
   - `contended_sqlite_wal`: SQLite database in WAL mode with a PERSISTENT
     background lock-holder process (`perfgate fuzz hold-wal-lock <db> --pidfile <path>`)
     that holds `BEGIN IMMEDIATE` throughout the benchmark and cleans up cleanly
     on SIGTERM/SIGINT
-  - `symlink_maze`: Nested symlinks (including safe cycles) to stress path resolution
+  - `symlink_maze` (alias: `unc_and_symlink_maze`): Nested relative symlinks (including safe cycles) to stress path resolution
 
 Key guarantees:
   1. Persistent WAL lock-holder stays alive during benchmark execution and
@@ -19,8 +19,8 @@ Key guarantees:
      `"os_cache_dropped"` (ONLY when dropping OS page caches actually succeeds
      before each run, or fresh copies are actually materialized per run).
   4. Direct composition with `epem` (honoring `--runs`, persisting trace/report
-     artifacts, and invoking `epem analyze --baseline --fail-on-regression`)
-     and `hyperfine`.
+     artifacts, cleaning up auto-created temp dirs, and invoking
+     `epem analyze --baseline --fail-on-regression`) and `hyperfine`.
 """
 
 from __future__ import annotations
@@ -52,8 +52,28 @@ ALL_SCENARIOS: tuple[str, ...] = (
     "symlink_maze",
 )
 
+SCENARIO_ALIASES: dict[str, str] = {
+    "large_skills_tree": "large_tree",
+    "enterprise_proxy_ca": "proxy_ca_bundle",
+    "unc_and_symlink_maze": "symlink_maze",
+}
+
+VALID_SCENARIO_CHOICES: tuple[str, ...] = ALL_SCENARIOS + tuple(SCENARIO_ALIASES.keys())
+
+
+def resolve_scenario_name(scenario: str) -> str:
+    """Resolve a canonical scenario name or legacy alias."""
+    canonical = SCENARIO_ALIASES.get(scenario, scenario)
+    if canonical not in ALL_SCENARIOS:
+        raise ValueError(
+            f"Unknown scenario `{scenario}`. Valid: {', '.join(ALL_SCENARIOS)} "
+            f"(aliases: {', '.join(sorted(SCENARIO_ALIASES.keys()))})"
+        )
+    return canonical
+
+
 # Genuine, valid DER-encoded self-signed X.509 CA certificate (CN=perfgate-fuzz-ca.invalid),
-# parseable by OpenSSL and rustls-pemfile/webpki when `openssl` CLI is unavailable.
+# parseable by OpenSSL and rustls-pemfile/webpki. Used by default for deterministic fixtures.
 _FALLBACK_VALID_X509_PEM = (
     "-----BEGIN CERTIFICATE-----\n"
     "MIIDJzCCAg+gAwIBAgIUaly8AK8cZ1zDqCoD1SpYqzDSsjUwDQYJKoZIhvcNAQEL\n"
@@ -77,8 +97,15 @@ _FALLBACK_VALID_X509_PEM = (
 )
 
 
-def _generate_valid_self_signed_pem() -> str:
-    """Return a valid self-signed X.509 PEM certificate (via `openssl` if installed, else embedded DER)."""
+def _generate_valid_self_signed_pem(*, fresh_openssl: bool = False) -> str:
+    """Return a valid self-signed X.509 PEM certificate.
+
+    Defaults to the deterministic embedded DER certificate `_FALLBACK_VALID_X509_PEM`
+    for reproducible, zero-overhead fixture generation. Pass `fresh_openssl=True`
+    to generate a fresh RSA-2048 cert via `openssl` when installed.
+    """
+    if not fresh_openssl:
+        return _FALLBACK_VALID_X509_PEM
     openssl_bin = shutil.which("openssl")
     if openssl_bin:
         with tempfile.TemporaryDirectory(prefix="perfgate_cert_") as td:
@@ -197,8 +224,7 @@ def setup_scenario(
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Materialize a single adversarial startup fixture directory."""
-    if scenario not in ALL_SCENARIOS:
-        raise ValueError(f"Unknown scenario `{scenario}`. Valid: {', '.join(ALL_SCENARIOS)}")
+    scenario = resolve_scenario_name(scenario)
 
     p = params or {}
     root = Path(dest_dir).resolve()
@@ -222,6 +248,7 @@ def setup_scenario(
     elif scenario == "deep_git_worktree":
         main_repo = root / "repo"
         main_repo.mkdir(parents=True, exist_ok=True)
+        base_date = "2026-01-01T00:00:00Z"
         git_env = dict(os.environ)
         git_env.update(
             {
@@ -229,17 +256,23 @@ def setup_scenario(
                 "GIT_AUTHOR_EMAIL": "perfgate@example.invalid",
                 "GIT_COMMITTER_NAME": "perfgate",
                 "GIT_COMMITTER_EMAIL": "perfgate@example.invalid",
+                "GIT_AUTHOR_DATE": base_date,
+                "GIT_COMMITTER_DATE": base_date,
             }
         )
         subprocess.run(["git", "init", "-q", str(main_repo)], check=True, env=git_env)
         commits = int(p.get("commits", 5))
         for i in range(commits):
+            commit_date = f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"
+            commit_env = dict(git_env)
+            commit_env["GIT_AUTHOR_DATE"] = commit_date
+            commit_env["GIT_COMMITTER_DATE"] = commit_date
             (main_repo / f"file_{i}.txt").write_text(f"commit {i}\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True, env=commit_env)
             subprocess.run(
                 ["git", "-C", str(main_repo), "commit", "-q", "-m", f"c{i}"],
                 check=True,
-                env=git_env,
+                env=commit_env,
             )
         wt_dir = root / "nested" / "deep" / "worktree"
         wt_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -254,8 +287,9 @@ def setup_scenario(
 
     elif scenario == "proxy_ca_bundle":
         cert_count = int(p.get("cert_count", 150))
+        fresh_openssl = bool(p.get("fresh_openssl", False))
         bundle = root / "ca-bundle.pem"
-        pem_cert = _generate_valid_self_signed_pem()
+        pem_cert = _generate_valid_self_signed_pem(fresh_openssl=fresh_openssl)
         bundle.write_text(pem_cert * cert_count, encoding="utf-8")
         env_overrides["SSL_CERT_FILE"] = str(bundle)
         env_overrides["REQUESTS_CA_BUNDLE"] = str(bundle)
@@ -292,7 +326,8 @@ def setup_scenario(
             nxt.mkdir(parents=True, exist_ok=True)
             link = nxt / f"back_{i}"
             if not link.exists() and not link.is_symlink():
-                os.symlink(prev, link)
+                # Relative ".." symlink keeps copied fixtures self-contained
+                os.symlink("..", link)
             prev = nxt
         (prev / "leaf.txt").write_text("leaf\n", encoding="utf-8")
         artifacts["maze_root"] = str(cur)
@@ -388,9 +423,11 @@ def run_fuzz_benchmark(
     artifact_dir: str | Path | None = None,
     sqlite_db_path: str | Path | None = None,
     sqlite_db_env_var: str | None = None,
+    fresh_openssl: bool = False,
     config: PerfGateConfig | None = None,
 ) -> dict[str, Any]:
     """Run a parameterized command inside an adversarial scenario fixture."""
+    scenario = resolve_scenario_name(scenario)
     if not cmd:
         raise ValueError("`--cmd` is required; perfgate fuzzer never hardcodes fake init flags.")
     if runs < 1:
@@ -402,12 +439,15 @@ def run_fuzz_benchmark(
         scenario_params["db_path"] = str(sqlite_db_path)
     if sqlite_db_env_var is not None:
         scenario_params["db_env_var"] = sqlite_db_env_var
+    if fresh_openssl:
+        scenario_params["fresh_openssl"] = True
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix=f"perfgate_fuzz_{scenario}_") if workdir is None else None
     base_dir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(workdir).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
 
     lock_proc: subprocess.Popen[str] | None = None
+    epem_tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
         fixture = setup_scenario(scenario, base_dir / "fixture", params=scenario_params)
         run_env = dict(os.environ)
@@ -474,9 +514,13 @@ def run_fuzz_benchmark(
             if not epem_exe:
                 raise FileNotFoundError(f"`{epem_bin}` binary not found")
 
-            persist_dir = Path(artifact_dir).resolve() if artifact_dir else (
-                Path(workdir).resolve() if workdir else Path(tempfile.mkdtemp(prefix=f"perfgate_epem_{scenario}_"))
-            )
+            if artifact_dir:
+                persist_dir = Path(artifact_dir).resolve()
+            elif workdir:
+                persist_dir = Path(workdir).resolve()
+            else:
+                epem_tmp_ctx = tempfile.TemporaryDirectory(prefix=f"perfgate_epem_{scenario}_")
+                persist_dir = Path(epem_tmp_ctx.name)
             persist_dir.mkdir(parents=True, exist_ok=True)
             epem_reports: list[dict[str, Any]] = []
             epem_trace_paths: list[str] = []
@@ -645,5 +689,7 @@ def run_fuzz_benchmark(
     finally:
         if lock_proc is not None:
             stop_wal_lock_holder(lock_proc)
+        if epem_tmp_ctx is not None:
+            epem_tmp_ctx.cleanup()
         if tmp_ctx is not None:
             tmp_ctx.cleanup()

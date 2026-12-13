@@ -14,13 +14,17 @@ ZERO Z3 / ZERO formal-proof theater:
     - Loops / branches / non-local control flow (`for`, `while`, `loop`, `if`,
       `match`, `return`, `break`, `continue`)
     - Mutable borrows (`&mut`) or local RAW/WAR/WAW data dependencies (including
-      destructuring `let (a, b) = ...`, index writes `arr[i] = ...`, field writes `s.f = ...`)
-    - Potential move / use-after-move overlaps (`reads_a & reads_b` when not `&`-borrowed)
+      destructuring `let (a, b) = ...`, index writes `arr[i] = ...`, field writes
+      `s.f = ...`, and `self.field = ...`)
+    - Potential move / use-after-move overlaps (`reads_a & reads_b` when not
+      `&`-borrowed and not an immutable `&T` function parameter)
     - Unanalyzed cross-function callees (including user-overridable trait methods
       like `.clone()`, `.into()`, `.to_string()`, `.map()`)
 
-  Only pairs with zero detected local syntactic hazards receive
-  `no_local_syntactic_hazard`, always accompanied by explicit soundness caveats.
+  In `--await-only` mode, requires BOTH statements to contain `.await` and emits
+  a 3-tier async concurrency verdict (`join_candidate`, `try_join_candidate`,
+  `needs_effect_review`, or `HAZARD_OR_UNKNOWN`) instead of unconditionally
+  disqualifying every `.await` pair on suspension points or async callees.
 """
 
 from __future__ import annotations
@@ -47,12 +51,16 @@ from perfgate.rust_syntax import (
     UNSAFE_RE,
     VERDICT_HAZARD,
     VERDICT_NO_LOCAL_HAZARD,
-    extract_functions_and_statements,
+    extract_function_blocks,
     has_unborrowed_use,
     reads_and_writes,
 )
 
 SCHEMA_VERSION = "1.0"
+
+VERDICT_JOIN_CANDIDATE = "join_candidate"
+VERDICT_TRY_JOIN_CANDIDATE = "try_join_candidate"
+VERDICT_NEEDS_EFFECT_REVIEW = "needs_effect_review"
 
 
 @dataclass(frozen=True)
@@ -63,7 +71,7 @@ class StatementPairAssessment:
     stmt_b_line: int
     stmt_a: str
     stmt_b: str
-    verdict: str  # "HAZARD_OR_UNKNOWN" | "no_local_syntactic_hazard"
+    verdict: str  # "HAZARD_OR_UNKNOWN" | "no_local_syntactic_hazard" | "join_candidate" | "try_join_candidate" | "needs_effect_review"
     hazards: list[str]
     involves_await: bool
 
@@ -80,47 +88,69 @@ def assess_statement_pair(
     stmt_a_line: int = 1,
     stmt_b_line: int = 2,
     allow_pure_callees: set[str] | None = None,
+    copy_idents: set[str] | frozenset[str] | None = None,
+    await_only: bool = False,
 ) -> StatementPairAssessment:
     """Conservatively assess whether two adjacent Rust statements have local syntactic hazards."""
+    hard_hazards: list[str] = []
+    review_hazards: list[str] = []
     hazards: list[str] = []
+
     masked_a = mask_rust_comments_and_strings(stmt_a)
     masked_b = mask_rust_comments_and_strings(stmt_b)
     combined = f"{masked_a}\n{masked_b}"
 
+    has_try = bool(TRY_OP_RE.search(masked_a) or TRY_OP_RE.search(masked_b))
+    has_await_a = bool(AWAIT_RE.search(masked_a))
+    has_await_b = bool(AWAIT_RE.search(masked_b))
+    involves_await = has_await_a or has_await_b
+
     # 1. `?` error short-circuiting
-    if TRY_OP_RE.search(masked_a) or TRY_OP_RE.search(masked_b):
+    if has_try:
         hazards.append("error_short_circuit_try_operator: `?` alters error precedence and short-circuiting")
 
     # 2. `unsafe`
     if UNSAFE_RE.search(combined):
-        hazards.append("unsafe_code: `unsafe` block or expression may perform unchecked memory/FFI effects")
+        msg = "unsafe_code: `unsafe` block or expression may perform unchecked memory/FFI effects"
+        hazards.append(msg)
+        hard_hazards.append(msg)
 
     # 3. Macro invocations
     macros = sorted(set(MACRO_CALL_RE.findall(combined)))
     if macros:
-        hazards.append(f"macro_invocation: unexpanded macro(s) {', '.join(m.strip() for m in macros[:4])}")
+        msg = f"macro_invocation: unexpanded macro(s) {', '.join(m.strip() for m in macros[:4])}"
+        hazards.append(msg)
+        review_hazards.append(msg)
 
     # 4. Bare `.await` suspension points
-    if AWAIT_RE.search(masked_a) or AWAIT_RE.search(masked_b):
+    if involves_await:
         hazards.append("await_suspension_point: `.await` polls a future with unanalyzed side effects and cancellation")
 
     # 5. Division/modulo potential panic hazard
     if DIV_MOD_RE.search(combined):
-        hazards.append("arithmetic_panic_hazard: `/` or `%` can panic on zero/overflow, changing panic order")
+        msg = "arithmetic_panic_hazard: `/` or `%` can panic on zero/overflow, changing panic order"
+        hazards.append(msg)
+        review_hazards.append(msg)
 
     # 6. Interior mutability primitives
     im_matches = sorted(set(INTERIOR_MUT_RE.findall(combined)))
     if im_matches:
-        hazards.append(f"interior_mutability: detected {', '.join(im_matches[:4])}")
+        msg = f"interior_mutability: detected {', '.join(im_matches[:4])}"
+        hazards.append(msg)
+        review_hazards.append(msg)
 
     # 7. Loops / branches / non-local control flow
     cf_matches = sorted(set(CONTROL_FLOW_RE.findall(combined)))
     if cf_matches:
-        hazards.append(f"control_flow: detected {', '.join(cf_matches)}")
+        msg = f"control_flow: detected {', '.join(cf_matches)}"
+        hazards.append(msg)
+        hard_hazards.append(msg)
 
     # 8. Mutable borrows
     if MUT_BORROW_RE.search(masked_a) or MUT_BORROW_RE.search(masked_b):
-        hazards.append("mutable_borrow: `&mut` may alias or mutate shared state")
+        msg = "mutable_borrow: `&mut` may alias or mutate shared state"
+        hazards.append(msg)
+        hard_hazards.append(msg)
 
     # 9. Local data dependencies (RAW / WAR / WAW) and move/use-after-move overlap
     reads_a, writes_a = reads_and_writes(stmt_a)
@@ -129,22 +159,30 @@ def assess_statement_pair(
     war = sorted(reads_a & writes_b)
     waw = sorted(writes_a & writes_b)
     if raw:
-        hazards.append(f"data_dependency_RAW: statement B reads {', '.join(raw)} written by A")
+        msg = f"data_dependency_RAW: statement B reads {', '.join(raw)} written by A"
+        hazards.append(msg)
+        hard_hazards.append(msg)
     if war:
-        hazards.append(f"data_dependency_WAR: statement B writes {', '.join(war)} read by A")
+        msg = f"data_dependency_WAR: statement B writes {', '.join(war)} read by A"
+        hazards.append(msg)
+        hard_hazards.append(msg)
     if waw:
-        hazards.append(f"data_dependency_WAW: both statements write {', '.join(waw)}")
+        msg = f"data_dependency_WAW: both statements write {', '.join(waw)}"
+        hazards.append(msg)
+        hard_hazards.append(msg)
 
+    copy_set = set(copy_idents or ())
     shared_reads = sorted(
         ident
         for ident in (reads_a & reads_b)
         if not ident[0].isupper()
+        and ident not in copy_set
         and (has_unborrowed_use(masked_a, ident) or has_unborrowed_use(masked_b, ident))
     )
     if shared_reads:
-        hazards.append(
-            f"potential_move_overlap: both statements use {', '.join(shared_reads)} by value (non-Copy move hazard)"
-        )
+        msg = f"potential_move_overlap: both statements use {', '.join(shared_reads)} by value (non-Copy move hazard)"
+        hazards.append(msg)
+        hard_hazards.append(msg)
 
     # 10. Unanalyzed cross-function callees
     pure = KNOWN_PURE_HELPERS | (allow_pure_callees or set())
@@ -164,8 +202,23 @@ def assess_statement_pair(
             f"unanalyzed_callees: cannot verify side effects of {', '.join(sorted(callees)[:5])}"
         )
 
-    involves_await = bool(AWAIT_RE.search(masked_a) or AWAIT_RE.search(masked_b))
-    verdict = VERDICT_HAZARD if hazards else VERDICT_NO_LOCAL_HAZARD
+    if await_only:
+        if hard_hazards:
+            verdict = VERDICT_HAZARD
+            out_hazards = hard_hazards + review_hazards
+        elif review_hazards:
+            verdict = VERDICT_NEEDS_EFFECT_REVIEW
+            out_hazards = review_hazards
+        elif has_try:
+            verdict = VERDICT_TRY_JOIN_CANDIDATE
+            out_hazards = []
+        else:
+            verdict = VERDICT_JOIN_CANDIDATE
+            out_hazards = []
+    else:
+        verdict = VERDICT_HAZARD if hazards else VERDICT_NO_LOCAL_HAZARD
+        out_hazards = hazards
+
     return StatementPairAssessment(
         function=function,
         file=file,
@@ -174,7 +227,7 @@ def assess_statement_pair(
         stmt_a=" ".join(stmt_a.split()),
         stmt_b=" ".join(stmt_b.split()),
         verdict=verdict,
-        hazards=hazards,
+        hazards=out_hazards,
         involves_await=involves_await,
     )
 
@@ -185,27 +238,39 @@ def analyze_rust_source(
     await_only: bool = False,
     allow_pure_callees: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Scan adjacent statement pairs across all functions in a Rust file."""
+    """Scan adjacent statement pairs across all functions and async blocks in a Rust file."""
     candidates: list[StatementPairAssessment] = []
-    for fn_name, stmts in extract_functions_and_statements(source):
+    for blk in extract_function_blocks(source):
+        stmts = blk.statements
         for i in range(len(stmts) - 1):
-            ln_a, s_a = stmts[i]
-            ln_b, s_b = stmts[i + 1]
-            if await_only and (".await" not in s_a and ".await" not in s_b):
+            sa = stmts[i]
+            sb = stmts[i + 1]
+            # Never propose swapping a final tail return expression
+            if sa.is_tail or sb.is_tail:
                 continue
+            if await_only:
+                ma = mask_rust_comments_and_strings(sa.text)
+                mb = mask_rust_comments_and_strings(sb.text)
+                if not (AWAIT_RE.search(ma) and AWAIT_RE.search(mb)):
+                    continue
             candidates.append(
                 assess_statement_pair(
-                    s_a,
-                    s_b,
-                    function=fn_name,
+                    sa.text,
+                    sb.text,
+                    function=blk.name,
                     file=file_label,
-                    stmt_a_line=ln_a,
-                    stmt_b_line=ln_b,
+                    stmt_a_line=sa.line,
+                    stmt_b_line=sb.line,
                     allow_pure_callees=allow_pure_callees,
+                    copy_idents=blk.immutable_ref_params,
+                    await_only=await_only,
                 )
             )
 
     no_hazard_count = sum(1 for c in candidates if c.verdict == VERDICT_NO_LOCAL_HAZARD)
+    join_count = sum(1 for c in candidates if c.verdict == VERDICT_JOIN_CANDIDATE)
+    try_join_count = sum(1 for c in candidates if c.verdict == VERDICT_TRY_JOIN_CANDIDATE)
+    review_count = sum(1 for c in candidates if c.verdict == VERDICT_NEEDS_EFFECT_REVIEW)
     hazard_count = sum(1 for c in candidates if c.verdict == VERDICT_HAZARD)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -219,6 +284,9 @@ def analyze_rust_source(
         "summary": {
             "pairs_evaluated": len(candidates),
             "no_local_syntactic_hazard": no_hazard_count,
+            "join_candidate": join_count,
+            "try_join_candidate": try_join_count,
+            "needs_effect_review": review_count,
             "hazard_or_unknown": hazard_count,
         },
         "candidates": [c.to_dict() for c in candidates],
@@ -244,16 +312,21 @@ def analyze_file(
 
 def format_human(result: dict[str, Any], *, show_all: bool = False) -> str:
     s = result["summary"]
+    extra_parts: list[str] = []
+    if s.get("join_candidate", 0) or s.get("try_join_candidate", 0) or s.get("needs_effect_review", 0):
+        extra_parts.append(f"{s.get('join_candidate', 0)} join_candidate")
+        extra_parts.append(f"{s.get('try_join_candidate', 0)} try_join_candidate")
+        extra_parts.append(f"{s.get('needs_effect_review', 0)} needs_effect_review")
+    else:
+        extra_parts.append(f"{s['no_local_syntactic_hazard']} no_local_syntactic_hazard")
+    extra_parts.append(f"{s['hazard_or_unknown']} HAZARD_OR_UNKNOWN")
     lines = [
         f"perfgate commute [experimental] ({result['analysis_kind']}): {s['pairs_evaluated']} pair(s) "
-        f"-> {s['no_local_syntactic_hazard']} no_local_syntactic_hazard, "
-        f"{s['hazard_or_unknown']} HAZARD_OR_UNKNOWN"
+        f"-> {', '.join(extra_parts)}"
     ]
-    shown = 0
     for c in result["candidates"]:
-        if not show_all and c["verdict"] != VERDICT_NO_LOCAL_HAZARD:
+        if not show_all and c["verdict"] == VERDICT_HAZARD:
             continue
-        shown += 1
         lines.append(
             f"  [{c['verdict']}] {c['function']} L{c['stmt_a_line']}<->L{c['stmt_b_line']}"
             + (f" — {'; '.join(c['hazards'])}" if c["hazards"] else "")

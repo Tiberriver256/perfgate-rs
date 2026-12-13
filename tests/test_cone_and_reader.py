@@ -81,7 +81,8 @@ class TestConeAndReader(unittest.TestCase):
             self.assertEqual(len(res_ts["symbol_matches"]), 1)
             self.assertEqual(res_ts["symbol_matches"][0]["item"]["start_line"], 6)
             self.assertIn("L6:", read_rust.format_human(res_ts))
-            self.assertIn(":6:     pub async fn start", res_ts["symbol_matches"][0]["code"])
+            self.assertIn("L6:     pub async fn start", res_ts["symbol_matches"][0]["code"])
+            self.assertNotIn(str(fp), res_ts["symbol_matches"][0]["code"])
 
             res_with_skel = read_rust.read_rust_file(fp, symbol="start", include_skeleton=True)
             self.assertIn("items", res_with_skel)

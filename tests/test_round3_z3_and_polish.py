@@ -200,7 +200,7 @@ fn clean_pair(x: i32) -> i32 {
     a + b
 }
 """
-        res = cache_audit.audit_rust_source(src)
+        res = cache_audit.audit_rust_source(src, include_all_calls=True)
         self.assertEqual(res["stability"], "experimental")
         by_fn = {c["function"]: c for c in res["candidates"]}
         self.assertEqual(by_fn["with_await"]["verdict"], cache_audit.VERDICT_HAZARD)

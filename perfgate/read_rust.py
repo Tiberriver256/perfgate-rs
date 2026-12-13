@@ -13,7 +13,11 @@ import re
 from typing import Any
 
 from perfgate import __version__
-from perfgate.rust_lex import mask_rust_comments_and_strings
+from perfgate.rust_lex import (
+    find_fn_body_brace,
+    find_matching_brace,
+    mask_rust_comments_and_strings,
+)
 
 SCHEMA_VERSION = "1.0"
 
@@ -39,9 +43,12 @@ class RustItem:
     is_async: bool = False
     is_pub: bool = False
     parent: str | None = None
+    cfg_attrs: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["cfg_attrs"] = list(self.cfg_attrs)
+        return d
 
 
 def _make_ts_parser() -> Any:
@@ -62,13 +69,48 @@ def _extract_signature_from_node(src_bytes: bytes, node: Any) -> str:
     return " ".join(raw.strip().split())
 
 
-def _start_line_with_attrs(node: Any) -> int:
-    """Include leading `attribute_item` siblings in the item's `start_line`."""
-    cur = node
+def _is_cfg_attr_text(attr_text: str) -> bool:
+    compact = re.sub(r"\s+", "", attr_text)
+    return compact.startswith("#[cfg(") or compact.startswith("#[cfg_attr(")
+
+
+def _leading_attrs_info(node: Any, src_bytes: bytes) -> tuple[int, tuple[str, ...]]:
+    """Walk upward over leading `attribute_item` and comment siblings.
+
+    Skips `line_comment`/`block_comment` siblings (e.g. `///` doc comments) so
+    outer `#[cfg(...)]`/`#[derive(...)]` attributes above doc comments are
+    preserved in `start_line` and `cfg_attrs`.
+    """
+    cur = node.prev_named_sibling
     start_row = node.start_point[0]
-    while cur.prev_named_sibling is not None and cur.prev_named_sibling.type == "attribute_item":
-        cur = cur.prev_named_sibling
-        start_row = cur.start_point[0]
+    cfg_attrs: list[str] = []
+    while cur is not None:
+        if cur.type == "attribute_item":
+            start_row = cur.start_point[0]
+            attr_text = " ".join(_node_text(src_bytes, cur).strip().split())
+            if _is_cfg_attr_text(attr_text):
+                cfg_attrs.append(attr_text)
+            cur = cur.prev_named_sibling
+        elif cur.type in ("line_comment", "block_comment"):
+            cur = cur.prev_named_sibling
+        else:
+            break
+    cfg_attrs.reverse()
+    return start_row + 1, tuple(cfg_attrs)
+
+
+def _start_line_with_attrs(node: Any) -> int:
+    """Include leading `attribute_item` siblings (even across doc comments) in `start_line`."""
+    cur = node.prev_named_sibling
+    start_row = node.start_point[0]
+    while cur is not None:
+        if cur.type == "attribute_item":
+            start_row = cur.start_point[0]
+            cur = cur.prev_named_sibling
+        elif cur.type in ("line_comment", "block_comment"):
+            cur = cur.prev_named_sibling
+        else:
+            break
     return start_row + 1
 
 
@@ -84,17 +126,19 @@ def _extract_items_treesitter(source: str, file_label: str) -> list[RustItem]:
             name_node = node.child_by_field_name("name")
             name = _node_text(src_bytes, name_node) if name_node else "<anon>"
             sig = _extract_signature_from_node(src_bytes, node)
+            start_line, cfg_attrs = _leading_attrs_info(node, src_bytes)
             items.append(
                 RustItem(
                     kind="fn",
                     name=name,
                     signature=sig,
                     file=file_label,
-                    start_line=_start_line_with_attrs(node),
+                    start_line=start_line,
                     end_line=node.end_point[0] + 1,
                     is_async=bool(re.search(r"\basync\s+fn\b", sig)),
                     is_pub=sig.startswith("pub"),
                     parent=parent_name,
+                    cfg_attrs=cfg_attrs,
                 )
             )
             return
@@ -102,17 +146,19 @@ def _extract_items_treesitter(source: str, file_label: str) -> list[RustItem]:
             name_node = node.child_by_field_name("name")
             name = _node_text(src_bytes, name_node) if name_node else "<macro>"
             first_line = _node_text(src_bytes, node).splitlines()[0].strip()
+            start_line, cfg_attrs = _leading_attrs_info(node, src_bytes)
             items.append(
                 RustItem(
                     kind="macro",
                     name=name,
                     signature=first_line,
                     file=file_label,
-                    start_line=_start_line_with_attrs(node),
+                    start_line=start_line,
                     end_line=node.end_point[0] + 1,
                     is_async=False,
                     is_pub=False,
                     parent=parent_name,
+                    cfg_attrs=cfg_attrs,
                 )
             )
             return
@@ -121,17 +167,19 @@ def _extract_items_treesitter(source: str, file_label: str) -> list[RustItem]:
             name_node = node.child_by_field_name("name")
             name = _node_text(src_bytes, name_node) if name_node else "<anon>"
             sig = _extract_signature_from_node(src_bytes, node)
+            start_line, cfg_attrs = _leading_attrs_info(node, src_bytes)
             items.append(
                 RustItem(
                     kind=kind,
                     name=name,
                     signature=sig,
                     file=file_label,
-                    start_line=_start_line_with_attrs(node),
+                    start_line=start_line,
                     end_line=node.end_point[0] + 1,
                     is_async=False,
                     is_pub=sig.startswith("pub"),
                     parent=parent_name,
+                    cfg_attrs=cfg_attrs,
                 )
             )
             if ntype in ("trait_item", "mod_item"):
@@ -149,17 +197,19 @@ def _extract_items_treesitter(source: str, file_label: str) -> list[RustItem]:
             else:
                 impl_label = type_name
             sig = _extract_signature_from_node(src_bytes, node)
+            start_line, cfg_attrs = _leading_attrs_info(node, src_bytes)
             items.append(
                 RustItem(
                     kind="impl",
                     name=impl_label,
                     signature=sig,
                     file=file_label,
-                    start_line=_start_line_with_attrs(node),
+                    start_line=start_line,
                     end_line=node.end_point[0] + 1,
                     is_async=False,
                     is_pub=False,
                     parent=parent_name,
+                    cfg_attrs=cfg_attrs,
                 )
             )
             body = node.child_by_field_name("body")
@@ -184,6 +234,41 @@ _FALLBACK_ITEM_RE = re.compile(
 )
 
 
+def _find_top_level_semi(masked: str, search_start: int) -> int:
+    """Locate the first `;` at depth 0 of `()`, `[]`, `<>`, `{}` (ignoring `[T; N]`)."""
+    paren_depth = 0
+    bracket_depth = 0
+    angle_depth = 0
+    brace_depth = 0
+    n = len(masked)
+    i = search_start
+    while i < n:
+        ch = masked[i]
+        if ch == "-" and i + 1 < n and masked[i + 1] == ">":
+            i += 2
+            continue
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif ch == "<" and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+            angle_depth += 1
+        elif ch == ">" and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and angle_depth > 0:
+            angle_depth -= 1
+        elif ch == ";" and paren_depth == 0 and bracket_depth == 0 and angle_depth == 0 and brace_depth == 0:
+            return i
+        i += 1
+    return -1
+
+
 def _extract_items_brace_fallback(source: str, file_label: str) -> list[RustItem]:
     masked = mask_rust_comments_and_strings(source)
     lines = source.splitlines()
@@ -192,16 +277,23 @@ def _extract_items_brace_fallback(source: str, file_label: str) -> list[RustItem
     for m in _FALLBACK_ITEM_RE.finditer(masked):
         start_off = m.start()
         decl_line = source.count("\n", 0, start_off) + 1
-        # Walk upward over contiguous outer `#[...]` attribute lines
+        # Walk upward over outer `#[...]` attribute lines (skipping `///`/`//` comment lines)
         start_line = decl_line
+        cfg_attrs: list[str] = []
         probe = decl_line - 2  # 0-based index of line immediately above decl_line
         while probe >= 0:
             stripped_prev = lines[probe].strip()
             if stripped_prev.startswith("#[") and not stripped_prev.startswith("#!["):
                 start_line = probe + 1
+                if _is_cfg_attr_text(stripped_prev):
+                    cfg_attrs.append(" ".join(stripped_prev.split()))
+                probe -= 1
+            elif stripped_prev.startswith("//"):
                 probe -= 1
             else:
                 break
+        cfg_attrs.reverse()
+
         raw_kind = m.group("kind")
         kind = "macro" if raw_kind == "macro_rules!" else raw_kind
         quals = m.group("quals") or ""
@@ -216,19 +308,10 @@ def _extract_items_brace_fallback(source: str, file_label: str) -> list[RustItem
             nm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", rest)
             name = nm.group(1) if nm else "<anon>"
 
-        brace_pos = masked.find("{", m.start())
-        semi_pos = masked.find(";", m.start())
+        brace_pos = find_fn_body_brace(masked, m.start())
+        semi_pos = _find_top_level_semi(masked, m.start())
         if brace_pos != -1 and (semi_pos == -1 or brace_pos < semi_pos):
-            depth = 0
-            end_off = brace_pos
-            for idx in range(brace_pos, len(masked)):
-                if masked[idx] == "{":
-                    depth += 1
-                elif masked[idx] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end_off = idx
-                        break
+            end_off = find_matching_brace(masked, brace_pos)
             end_line = source.count("\n", 0, end_off) + 1
             sig = " ".join(source[m.start() : brace_pos].strip().split())
         elif semi_pos != -1:
@@ -249,6 +332,7 @@ def _extract_items_brace_fallback(source: str, file_label: str) -> list[RustItem
                 is_async=is_async,
                 is_pub=is_pub,
                 parent=None,
+                cfg_attrs=tuple(cfg_attrs),
             )
         )
     return items
@@ -276,6 +360,7 @@ def read_rust_file(
 
     When `symbol` or `line_range` is requested, omits the full `items` skeleton
     from JSON output unless `include_skeleton=True` to avoid payload bloat.
+    Uses compact `L<ln>: ` line prefixes (storing `file` once at top level).
     """
     path = Path(file_path).resolve()
     if not path.is_file():
@@ -310,7 +395,7 @@ def read_rust_file(
         excerpts = []
         for it in chosen:
             body_lines = [
-                f"{path}:{ln}: {lines[ln - 1]}"
+                f"L{ln}: {lines[ln - 1]}"
                 for ln in range(max(1, it.start_line), min(len(lines), it.end_line) + 1)
             ]
             excerpts.append(
@@ -331,7 +416,7 @@ def read_rust_file(
         result["line_slice"] = {
             "start_line": s_ln,
             "end_line": e_ln,
-            "code": "\n".join(f"{path}:{ln}: {lines[ln - 1]}" for ln in range(s_ln, e_ln + 1)),
+            "code": "\n".join(f"L{ln}: {lines[ln - 1]}" for ln in range(s_ln, e_ln + 1)),
         }
 
     return result
@@ -349,11 +434,9 @@ def format_human(result: dict[str, Any]) -> str:
             it = m["item"]
             out.append(f"  -- L{it['start_line']}-L{it['end_line']} [{it['kind']}] {it['name']} --")
             for raw_ln in m["code"].splitlines():
-                # Strip redundant repeated file path prefix in human output -> L{ln}: ...
                 prefix = f"{result['file']}:"
                 if raw_ln.startswith(prefix):
-                    rest = raw_ln[len(prefix) :]
-                    out.append(f"  L{rest}")
+                    out.append(f"  L{raw_ln[len(prefix):]}")
                 else:
                     out.append(f"  {raw_ln}")
         return "\n".join(out)
@@ -367,7 +450,9 @@ def format_human(result: dict[str, Any]) -> str:
         return "\n".join(out)
     for it in result.get("items", []):
         prefix = f"{it['parent']}::" if it.get("parent") else ""
+        cfg_list = it.get("cfg_attrs") or []
+        cfg_prefix = (" ".join(cfg_list) + " ") if cfg_list else ""
         out.append(
-            f"  L{it['start_line']}-L{it['end_line']} [{it['kind']}] {prefix}{it['name']} — {it['signature']}"
+            f"  L{it['start_line']}-L{it['end_line']} [{it['kind']}] {prefix}{it['name']} — {cfg_prefix}{it['signature']}"
         )
     return "\n".join(out)
