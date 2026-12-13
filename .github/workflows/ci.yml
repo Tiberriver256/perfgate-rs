@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv /tmp/pg-venv
-          /tmp/pg-venv/bin/pip install --no-deps --no-build-isolation .
+          /tmp/pg-venv/bin/pip install --no-deps .
           cd /tmp
           /tmp/pg-venv/bin/perfgate --version
           /tmp/pg-venv/bin/perfgate fuzz list-scenarios --json
