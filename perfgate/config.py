@@ -129,11 +129,13 @@ def _parse_config_dict(data: dict[str, Any], source_path: str | None) -> PerfGat
     project_name = str(data.get("project", {}).get("name", ""))
 
     h_raw = data.get("hygiene", {}) or {}
+    custom_ignores = _as_str_tuple(h_raw.get("ignore_globs"))
+    merged_ignores = tuple(dict.fromkeys(DEFAULT_IGNORE_GLOBS + custom_ignores))
     hygiene = HygieneConfig(
         disallowed_startup_spawns=_as_str_tuple(h_raw.get("disallowed_startup_spawns")),
         protected_security_guards=_as_str_tuple(h_raw.get("protected_security_guards")),
         startup_path_globs=_as_str_tuple(h_raw.get("startup_path_globs")),
-        ignore_globs=_as_str_tuple(h_raw.get("ignore_globs"), DEFAULT_IGNORE_GLOBS),
+        ignore_globs=merged_ignores,
         allow_in_cfg_test=bool(h_raw.get("allow_in_cfg_test", True)),
     )
 

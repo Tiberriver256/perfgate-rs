@@ -1,0 +1,15 @@
+# Tier 1 workspace-root-safe `clippy.toml` `disallowed-methods` snippet.
+#
+# Contains ONLY the 5 high-signal blocking primitives safe to enable at a
+# Cargo workspace root without noisy churn in synchronous utilities.
+# Append these entries into your existing workspace `clippy.toml`
+# `disallowed-methods = [ ... ]` array, and run against production targets:
+#   cargo clippy --lib --bins -- -D clippy::disallowed_methods
+
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "Blocks executor thread; use tokio::time::sleep in async code or annotate with #[allow(clippy::disallowed_methods)] with justification." },
+  { path = "std::process::Command::spawn", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::process::Command::output", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::process::Command::status", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::net::TcpStream::connect", reason = "Blocking network connect on startup path; use tokio::net::TcpStream::connect." },
+]

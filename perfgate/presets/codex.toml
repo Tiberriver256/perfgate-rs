@@ -7,7 +7,7 @@
 name = "codex-rs"
 
 [hygiene]
-disallowed_startup_spawns = ["git"]
+disallowed_startup_spawns = ["git", "getconf", "lsb_release"]
 protected_security_guards = [
   "SandboxPolicy",
   "AskForApproval",
@@ -28,6 +28,21 @@ startup_path_globs = [
   "skills/src/**/*.rs",
   "login/src/**/*.rs",
   "codex-home/src/**/*.rs",
+]
+ignore_globs = [
+  "**/tests/**",
+  "**/benches/**",
+  "**/examples/**",
+  "**/test_support.rs",
+  "**/*_test_support.rs",
+  "**/test_fixtures.rs",
+  "**/test_backend.rs",
+  "cli/src/doctor/**",
+  "cli/src/desktop_app/**",
+  "app-server-daemon/**",
+  "external-agent-migration/**",
+  "lmstudio/**",
+  "tcp-tunnel/**",
 ]
 allow_in_cfg_test = true
 

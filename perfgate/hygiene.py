@@ -2,10 +2,13 @@
 
 Detects:
   - PG001 (RUST-ASYNC-BLOCKING): Blocking `std::fs::*(...)`, `std::thread::sleep(...)`,
-    synchronous `std::process::Command::new(...)`, or `std::net::TcpStream::connect(...)`
-    (including file-level `use` aliases) inside `async fn` or `async [move] { ... }` blocks
-    (outside `spawn_blocking`, `block_in_place`, `std::thread::spawn`/`scope`/`Builder::spawn`,
-    and nested synchronous `fn` items).
+    synchronous `std::process::Command::new(...)`, `std::net::TcpStream::connect(...)`,
+    blocking `Path` methods (`.canonicalize()`, `.exists()`, `.symlink_metadata()`),
+    and blocking crate calls (`tempfile`, `fs_err`, `walkdir`, `ignore`, `reqwest::blocking`,
+    `rusqlite::Connection::open*`), including file-level `use` aliases, inside `async fn`
+    or `async [move] { ... }` blocks (outside `spawn_blocking`, `block_in_place`,
+    `std::thread::spawn`/`scope`/`Builder::spawn`, same-file off-executor wrappers, and
+    nested synchronous `fn` items).
   - PG002 (RUST-DISALLOWED-STARTUP-SPAWN): Configured disallowed subprocess spawns
     (from `perfgate.toml` / `--preset`) in production startup code.
   - PG003 (RUST-WINDOWS-UNIX-TOKIO): Unix-only Tokio/std APIs whose enclosing
@@ -15,6 +18,10 @@ Detects:
     (Trojan Source, CVE-2021-42574) anywhere in source, including comments and tests.
   - PG005 (RUST-DIFF-SECURITY-GUARD-REMOVED): Configured protected security guard symbols
     removed in a `--git-diff` hunk without re-addition.
+  - PG006 (RUST-STAT-OPEN-DOUBLE-SCAN): Intra-function TOCTOU stat-then-open double-scan
+    (`Path::exists()`/`is_file()`/`is_dir()` or `fs::try_exists()`/`fs::exists()` followed
+    within 15 lines by `read_to_string`/`read_dir`/`fs::read`/`File::open`/`fs::metadata`/
+    `fs::symlink_metadata` on the same path), which triggers redundant AV/kernel scans.
 
 Caveats:
   This gate is a fast lexical/syntactic scanner with symbolic `#[cfg(...)]`
@@ -60,6 +67,7 @@ RULE_DISALLOWED_SPAWN = "RUST-DISALLOWED-STARTUP-SPAWN"
 RULE_WINDOWS_UNIX_TOKIO = "RUST-WINDOWS-UNIX-TOKIO"
 RULE_TROJAN_SOURCE = "RUST-TROJAN-SOURCE-UNICODE"
 RULE_DIFF_SECURITY_GUARD = "RUST-DIFF-SECURITY-GUARD-REMOVED"
+RULE_STAT_OPEN_DOUBLE_SCAN = "RUST-STAT-OPEN-DOUBLE-SCAN"
 
 LEXICAL_CAVEATS: tuple[str, ...] = (
     "Lexical/syntactic scanner with symbolic #[cfg(...)] checking; does not expand macros or resolve cross-crate re-exports.",
@@ -72,10 +80,10 @@ RULES_METADATA: dict[str, dict[str, str]] = {
         "name": "BlockingCallInAsyncFn",
         "shortDescription": "Synchronous blocking I/O or sleep inside an async function or block",
         "fullDescription": (
-            "Calling blocking std::fs functions, std::thread::sleep, or synchronous "
-            "std::process::Command execution directly inside an async fn or async block stalls "
-            "the async executor thread. Use tokio::fs / tokio::process or offload "
-            "via tokio::task::spawn_blocking."
+            "Calling blocking std::fs functions, std::thread::sleep, blocking Path methods, "
+            "or synchronous subprocess/blocking-crate calls directly inside an async fn or "
+            "async block stalls the async executor thread. Use tokio::fs / tokio::process or "
+            "offload via tokio::task::spawn_blocking."
         ),
         "defaultLevel": "error",
     },
@@ -120,6 +128,18 @@ RULES_METADATA: dict[str, dict[str, str]] = {
         ),
         "defaultLevel": "error",
     },
+    RULE_STAT_OPEN_DOUBLE_SCAN: {
+        "id": RULE_STAT_OPEN_DOUBLE_SCAN,
+        "name": "StatOpenDoubleScan",
+        "shortDescription": "TOCTOU stat probe immediately followed by open/read on the same path",
+        "fullDescription": (
+            "Checking Path::exists()/is_file()/is_dir() or fs::try_exists() and then "
+            "opening/reading the same path within a few lines performs a redundant stat() "
+            "and triggers double endpoint-security scans. Open or read directly and handle "
+            "io::ErrorKind::NotFound."
+        ),
+        "defaultLevel": "warning",
+    },
 }
 
 BIDI_CODEPOINTS: frozenset[int] = frozenset(
@@ -146,6 +166,21 @@ _BLOCKING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("std::thread::sleep", re.compile(r"\bstd::thread::sleep\s*\(")),
     ("std::process::Command", re.compile(r"\bstd::process::Command::new\s*\(")),
     ("std::net::TcpStream::connect", re.compile(r"\bstd::net::TcpStream::connect\s*\(")),
+    # High-precision blocking Path syscall methods (post-match guard rejects `.await`)
+    ("Path::canonicalize", re.compile(r"\.canonicalize\s*\(\s*\)")),
+    ("Path::exists", re.compile(r"\.exists\s*\(\s*\)")),
+    ("Path::symlink_metadata", re.compile(r"\.symlink_metadata\s*\(\s*\)")),
+    # Globally unambiguous blocking crate calls
+    ("tempfile::NamedTempFile", re.compile(r"\btempfile::NamedTempFile::new(?:_in)?\s*\(")),
+    ("tempfile::TempDir", re.compile(r"\btempfile::TempDir::new(?:_in)?\s*\(")),
+    ("tempfile::tempfile", re.compile(r"\btempfile::tempfile(?:_in)?\s*\(")),
+    ("fs_err", re.compile(r"\bfs_err::[a-z_][A-Za-z0-9_]*\s*\(")),
+    ("fs_err::File", re.compile(r"\bfs_err::File::(?:open|create|create_new|options)\s*\(")),
+    ("fs_err::OpenOptions", re.compile(r"\bfs_err::OpenOptions::new\s*\(")),
+    ("walkdir::WalkDir", re.compile(r"\bwalkdir::WalkDir::new\s*\(")),
+    ("ignore::WalkBuilder", re.compile(r"\bignore::WalkBuilder::new\s*\(")),
+    ("reqwest::blocking", re.compile(r"\breqwest::blocking::[A-Za-z_][A-Za-z0-9_:]*\s*\(")),
+    ("rusqlite::Connection::open", re.compile(r"\brusqlite::Connection::open[A-Za-z0-9_]*\s*\(")),
 )
 
 _UNIX_ONLY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -162,6 +197,9 @@ _ASYNC_FN_RE = re.compile(
 _SYNC_FN_RE = re.compile(
     r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
+_ANY_FN_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:async\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
 _ASYNC_BLOCK_RE = re.compile(r"\basync\s+(?:move\s+)?\{")
 _OFF_EXECUTOR_DIRECT_RE = re.compile(
     r"\b(?:spawn_blocking|block_in_place|(?:std::)?thread::(?:spawn|scope))(?:::<[^>]*>)?\s*\("
@@ -169,16 +207,60 @@ _OFF_EXECUTOR_DIRECT_RE = re.compile(
 _THREAD_BUILDER_RE = re.compile(r"\b(?:std::)?thread::Builder::new\s*\(")
 _METHOD_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
 _TURBOFISH_RE = re.compile(r"::<[^>]*>")
+_MOD_DECL_RE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 
 _TEST_PATH_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples"})
+_TEST_SUPPORT_NAMES: frozenset[str] = frozenset(
+    {"tests.rs", "test_support.rs", "test_fixtures.rs", "test_backend.rs"}
+)
 
 _USE_STD_FS_MOD_RE = re.compile(r"\buse\s+std::fs(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;")
+_USE_STD_GROUP_RE = re.compile(r"\buse\s+std::\{([^}]+)\}\s*;")
 _USE_STD_FS_ITEMS_RE = re.compile(
-    r"\buse\s+std::fs::(\{[^}]+\}|[a-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)\s*;"
+    r"\buse\s+std::fs::(\{[^}]+\}|[A-Za-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)\s*;"
 )
+_USE_STD_THREAD_MOD_RE = re.compile(r"\buse\s+std::thread(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;")
 _USE_STD_THREAD_SLEEP_RE = re.compile(
     r"\buse\s+std::thread::(?:sleep(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?|\{[^}]*\bsleep\b(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?[^}]*\})\s*;"
 )
+_USE_STD_PROCESS_CMD_RE = re.compile(
+    r"\buse\s+std::process::(?:Command(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?|\{[^}]*\bCommand\b(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?[^}]*\})\s*;"
+)
+_USE_STD_NET_TCP_RE = re.compile(
+    r"\buse\s+std::net::(?:TcpStream(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?|\{[^}]*\bTcpStream\b(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?[^}]*\})\s*;"
+)
+
+_TOKIO_FILE_IMPORT_RE = re.compile(r"\buse\s+tokio::fs::(?:File\b|\{[^}]*\bFile\b[^}]*\})")
+_TOKIO_OPEN_OPTIONS_IMPORT_RE = re.compile(
+    r"\buse\s+tokio::fs::(?:OpenOptions\b|\{[^}]*\bOpenOptions\b[^}]*\})"
+)
+_TOKIO_CMD_IMPORT_RE = re.compile(r"\buse\s+tokio::process::(?:Command\b|\{[^}]*\bCommand\b[^}]*\})")
+_TOKIO_TCP_IMPORT_RE = re.compile(r"\buse\s+tokio::net::(?:TcpStream\b|\{[^}]*\bTcpStream\b[^}]*\})")
+
+_DEV_NULL_OPEN_RE = re.compile(r'\s*"(?:/dev/null|NUL)"\s*\)')
+_AWAIT_SUFFIX_RE = re.compile(r"\s*(?:\?\s*)?\.await\b")
+
+# PG006 (RUST-STAT-OPEN-DOUBLE-SCAN) patterns and guards
+_PG006_METHOD_PROBE_RE = re.compile(
+    r"(?P<recv>[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_path|as_ref|to_path_buf|clone)\(\s*\))*)\s*\.\s*(?P<method>exists|is_file|is_dir)\s*\(\s*\)"
+)
+_PG006_FN_PROBE_RE = re.compile(
+    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>try_exists|exists)\s*\((?P<arg>[^()]+)\)"
+)
+_PG006_OPEN_RE = re.compile(
+    r"\b(?:(?:std|tokio|fs_err)::)?(?:fs::(?P<fs_fn>read_to_string|read_dir|read|metadata|symlink_metadata)|File::(?P<file_fn>open))\s*\((?P<arg>[^()]+)\)"
+)
+_PG006_METADATA_RECEIVERS: frozenset[str] = frozenset(
+    {"meta", "metadata", "md", "file_type", "ft", "entry", "stat"}
+)
+_PG006_MUTATION_RE = re.compile(
+    r"\b(?:write|write_all|create|create_dir|create_dir_all|create_new|rename|remove_file|remove_dir|remove_dir_all|copy|symlink|persist)\s*\("
+)
+_PG006_EARLY_EXIT_RE = re.compile(r"\b(?:return|continue|break|bail!)\b")
+_PG006_METADATA_CHAIN_RE = re.compile(
+    r"(?:\.(?:symlink_)?metadata\s*\(|\.(?:file_type)\s*\(|\.is_ok_and\s*\(\s*\|)"
+)
+_PG006_NORM_PATH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
 
 @dataclass(frozen=True)
@@ -197,14 +279,173 @@ class Finding:
 
 
 def _is_test_or_example_path(rel_path: str) -> bool:
-    """Return True if `rel_path` matches Rust test/bench/example directory or filename conventions."""
+    """Return True if `rel_path` matches Rust test/bench/example/test-support path conventions."""
     parts = Path(rel_path.replace("\\", "/")).parts
     if not parts:
         return False
-    if any(part in _TEST_PATH_DIRS for part in parts[:-1]):
-        return True
+    parent_parts = parts[:-1]
     name = parts[-1]
-    return name == "tests.rs" or name.endswith("_tests.rs") or name.endswith("_test.rs")
+    if any(part in _TEST_PATH_DIRS for part in parent_parts):
+        return True
+    if "bin" in parent_parts and name.startswith("test_"):
+        return True
+    return (
+        name in _TEST_SUPPORT_NAMES
+        or name.endswith("_tests.rs")
+        or name.endswith("_test.rs")
+        or name.endswith("_test_support.rs")
+    )
+
+
+def _split_top_level_commas(text: str) -> list[tuple[int, int, str]]:
+    """Split `text` on depth-0 commas, returning `(start, end, slice)` spans relative to `text`."""
+    out: list[tuple[int, int, str]] = []
+    paren = 0
+    bracket = 0
+    brace = 0
+    angle = 0
+    start = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "<" and (i + 1 >= n or text[i + 1] not in ("=", "<")):
+            angle += 1
+        elif ch == ">" and (i == 0 or text[i - 1] not in ("-", "=", ">", "<")) and angle > 0:
+            angle -= 1
+        elif ch == "," and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+            out.append((start, i, text[start:i]))
+            start = i + 1
+        i += 1
+    if start < n or out:
+        tail = text[start:n]
+        if tail.strip():
+            out.append((start, n, tail))
+    return out
+
+
+def _collect_same_file_off_executor_wrappers(
+    masked: str,
+    direct_spans: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Propagate off-executor closure exemptions across single-hop same-file helper functions.
+
+    If a function `fn helper(..., f: impl FnOnce(...))` or `fn helper<F: FnOnce(...)>(..., f: F)`
+    only references `f` inside already-collected off-executor spans (e.g. `spawn_blocking(f)` or
+    `spawn_blocking(move || { ... f(...) ... })`), exempt the `f` argument span at call sites
+    in the same file.
+    """
+    if not direct_spans or "Fn" not in masked:
+        return []
+
+    n = len(masked)
+    wrappers: list[tuple[str, int, bool]] = []  # (fn_name, arg_index_excl_self, is_method)
+
+    for m in _ANY_FN_RE.finditer(masked):
+        fn_name = m.group(1)
+        pos = m.end()
+        while pos < n and masked[pos] in " \t\r\n":
+            pos += 1
+        generic_text = ""
+        if pos < n and masked[pos] == "<":
+            g_start = pos + 1
+            depth = 1
+            pos += 1
+            while pos < n and depth > 0:
+                if masked[pos] == "<":
+                    depth += 1
+                elif masked[pos] == ">":
+                    depth -= 1
+                pos += 1
+            generic_text = masked[g_start : pos - 1]
+            while pos < n and masked[pos] in " \t\r\n":
+                pos += 1
+        if pos >= n or masked[pos] != "(":
+            continue
+        params_close = find_matching_paren(masked, pos)
+        params_text = masked[pos + 1 : params_close]
+        body_brace = find_fn_body_brace(masked, params_close + 1)
+        if body_brace == -1:
+            continue
+        sig_tail = masked[params_close + 1 : body_brace]
+        body_end = find_matching_brace(masked, body_brace)
+
+        # Find generic type params bounded by Fn/FnOnce/FnMut
+        fn_generics: set[str] = set()
+        for gm in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)\s*:\s*[^,>]*\bFn(?:Once|Mut)?\b", generic_text):
+            fn_generics.add(gm.group(1))
+        for wm in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)\s*:\s*[^,{]*\bFn(?:Once|Mut)?\b", sig_tail):
+            fn_generics.add(wm.group(1))
+
+        raw_params = _split_top_level_commas(params_text)
+        is_method = False
+        arg_idx = 0
+        closure_params: list[tuple[int, str]] = []
+        for idx, (_, _, raw_p) in enumerate(raw_params):
+            p = raw_p.strip()
+            if not p:
+                continue
+            if idx == 0 and re.match(r"^(?:&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?)?(?:mut\s+)?self\b", p):
+                is_method = True
+                continue
+            if ":" in p:
+                lhs, rhs = p.split(":", 1)
+                pm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", lhs.strip())
+                if pm:
+                    pname = pm.group(1)
+                    rhs_s = rhs.strip()
+                    is_closure_type = bool(
+                        re.search(r"\b(?:impl|dyn)\b[^,)]*\bFn(?:Once|Mut)?\b", rhs_s)
+                    ) or any(re.search(rf"\b{re.escape(g)}\b", rhs_s) for g in fn_generics)
+                    if is_closure_type:
+                        closure_params.append((arg_idx, pname))
+            arg_idx += 1
+
+        if not closure_params:
+            continue
+
+        body_slice = masked[body_brace + 1 : body_end]
+        for c_arg_idx, pname in closure_params:
+            use_pat = re.compile(rf"(?<!\.)(?<!::)\b{re.escape(pname)}\b(?!\s*:)")
+            uses = [body_brace + 1 + um.start() for um in use_pat.finditer(body_slice)]
+            if uses and all(_in_any_span(u, direct_spans) for u in uses):
+                wrappers.append((fn_name, c_arg_idx, is_method))
+
+    if not wrappers:
+        return []
+
+    extra_spans: list[tuple[int, int]] = []
+    for fn_name, c_arg_idx, is_method in wrappers:
+        if is_method:
+            call_re = re.compile(rf"\.\s*{re.escape(fn_name)}(?:::<[^>]*>)?\s*\(")
+        else:
+            call_re = re.compile(rf"(?<!\.)\b{re.escape(fn_name)}(?:::<[^>]*>)?\s*\(")
+        for cm in call_re.finditer(masked):
+            if not is_method:
+                prefix = masked[max(0, cm.start() - 12) : cm.start()]
+                if re.search(r"\bfn\s+$", prefix):
+                    continue
+            open_p = cm.end() - 1
+            close_p = find_matching_paren(masked, open_p)
+            args_text = masked[open_p + 1 : close_p]
+            args = _split_top_level_commas(args_text)
+            if c_arg_idx < len(args):
+                a_start, a_end, _ = args[c_arg_idx]
+                extra_spans.append((open_p + 1 + a_start, open_p + 1 + a_end))
+
+    return extra_spans
 
 
 def _collect_off_executor_spans(masked: str) -> list[tuple[int, int]]:
@@ -216,6 +457,7 @@ def _collect_off_executor_spans(masked: str) -> list[tuple[int, int]]:
       - `std::thread::spawn(...)` / `thread::spawn(...)`
       - `std::thread::scope(...)` / `thread::scope(...)`
       - `std::thread::Builder::new()...spawn(...)` / `thread::Builder::new()...spawn(...)`
+      - Single-hop same-file wrapper helpers whose closure parameter is only used off-executor
     """
     spans: list[tuple[int, int]] = []
     n = len(masked)
@@ -255,23 +497,71 @@ def _collect_off_executor_spans(masked: str) -> list[tuple[int, int]]:
                 break
             pos = close_paren + 1
 
+    spans.extend(_collect_same_file_off_executor_wrappers(masked, spans))
     return spans
 
 
-def _item_span_after_attr(masked: str, attr_start: int, attr_end: int) -> tuple[int, int] | None:
-    """Advance from the end of an outer attribute past stacked attributes to the attached item's `{...}` or `;`."""
+def _item_span_after_attr(
+    masked: str,
+    attr_start: int,
+    attr_end: int,
+    *,
+    in_brace_block: bool = False,
+) -> tuple[int, int] | None:
+    """Advance from the end of an outer attribute past stacked attributes to the attached item's span.
+
+    Tracks `(`, `[`, `<` depths so `;` inside array types (`[u8; 4]`) or `,` inside
+    parameter/generic lists do not terminate early. When `in_brace_block` is True
+    (inside a struct/enum/match/mod `{ ... }`), a depth-0 `,` (outside `where` clauses)
+    or `}` terminates the item cleanly without leaking onto subsequent items.
+    """
     n = len(masked)
     pos = attr_end
+    paren_depth = 0
+    bracket_depth = 0
+    angle_depth = 0
+    saw_where = False
+
     while pos < n:
         ch = masked[pos]
-        if ch == "#" and pos + 1 < n and masked[pos + 1] == "[":
-            pos = find_matching_bracket(masked, pos + 1) + 1
-            continue
-        if ch == "{":
-            end = find_matching_brace(masked, pos)
-            return (attr_start, end + 1)
-        if ch == ";":
-            return (attr_start, pos + 1)
+        if paren_depth == 0 and bracket_depth == 0 and angle_depth == 0:
+            if ch == "#":
+                j = pos + 1
+                while j < n and masked[j] in " \t\r\n":
+                    j += 1
+                if j < n and masked[j] == "[":
+                    pos = find_matching_bracket(masked, j) + 1
+                    continue
+            if ch == "w" and masked[pos : pos + 5] == "where":
+                prev_ok = pos == 0 or not (masked[pos - 1].isalnum() or masked[pos - 1] == "_")
+                next_ok = pos + 5 >= n or not (masked[pos + 5].isalnum() or masked[pos + 5] == "_")
+                if prev_ok and next_ok:
+                    saw_where = True
+                    pos += 5
+                    continue
+            if ch == "{":
+                end = find_matching_brace(masked, pos)
+                return (attr_start, end + 1)
+            if ch == ";":
+                return (attr_start, pos + 1)
+            if in_brace_block:
+                if ch == "," and not saw_where:
+                    return (attr_start, pos + 1)
+                if ch == "}":
+                    return (attr_start, pos)
+
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "<" and (pos + 1 >= n or masked[pos + 1] not in ("=", "<")):
+            angle_depth += 1
+        elif ch == ">" and (pos == 0 or masked[pos - 1] not in ("-", "=", ">", "<")) and angle_depth > 0:
+            angle_depth -= 1
         pos += 1
     return None
 
@@ -314,7 +604,9 @@ def _collect_attribute_scopes(
                 if is_inner:
                     span: tuple[int, int] | None = brace_stack[-1] if brace_stack else (0, n)
                 else:
-                    span = _item_span_after_attr(masked, i, close_b + 1)
+                    span = _item_span_after_attr(
+                        masked, i, close_b + 1, in_brace_block=bool(brace_stack)
+                    )
                 if re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", raw_attr, flags=re.DOTALL):
                     if span:
                         explicit_test_spans.append(span)
@@ -338,27 +630,70 @@ def _enclosing_cfg_stack(offset: int, cfg_spans: list[tuple[int, int, str]]) -> 
 
 
 def _collect_imported_blocking_patterns(masked: str) -> list[tuple[str, re.Pattern[str]]]:
-    """Track file-level `use std::fs` and `use std::thread::sleep` imports."""
+    """Track file-level `use std::{fs, thread}`, `use std::fs::{File, OpenOptions, ...}`,
+    `use std::process::Command`, `use std::net::TcpStream`, and `use std::thread::sleep` imports.
+    """
     extra: list[tuple[str, re.Pattern[str]]] = []
     seen_labels: set[str] = set()
 
-    for m in _USE_STD_FS_MOD_RE.finditer(masked):
-        alias = m.group(1) or "fs"
+    has_tokio_file = bool(_TOKIO_FILE_IMPORT_RE.search(masked))
+    has_tokio_open_options = bool(_TOKIO_OPEN_OPTIONS_IMPORT_RE.search(masked))
+    has_tokio_cmd = bool(_TOKIO_CMD_IMPORT_RE.search(masked))
+    has_tokio_tcp = bool(_TOKIO_TCP_IMPORT_RE.search(masked))
+
+    def _add_fs_mod_alias(alias: str) -> None:
         key = f"use:{alias}::"
-        if key not in seen_labels:
-            seen_labels.add(key)
-            extra.append(
-                (
-                    f"std::fs (via `{alias}`)",
-                    re.compile(rf"(?<!::)\b{re.escape(alias)}::[a-z_][A-Za-z0-9_]*\s*\("),
-                )
+        if key in seen_labels:
+            return
+        seen_labels.add(key)
+        extra.append(
+            (
+                f"std::fs (via `{alias}`)",
+                re.compile(rf"(?<!::)\b{re.escape(alias)}::[a-z_][A-Za-z0-9_]*\s*\("),
             )
-            extra.append(
-                (
-                    f"std::fs::File (via `{alias}`)",
-                    re.compile(rf"(?<!::)\b{re.escape(alias)}::File::(?:open|create|create_new|options)\s*\("),
-                )
+        )
+        extra.append(
+            (
+                f"std::fs::File (via `{alias}`)",
+                re.compile(rf"(?<!::)\b{re.escape(alias)}::File::(?:open|create|create_new|options)\s*\("),
             )
+        )
+        extra.append(
+            (
+                f"std::fs::OpenOptions (via `{alias}`)",
+                re.compile(rf"(?<!::)\b{re.escape(alias)}::OpenOptions::new\s*\("),
+            )
+        )
+
+    def _add_thread_mod_alias(alias: str) -> None:
+        key = f"use_thread:{alias}::"
+        if key in seen_labels:
+            return
+        seen_labels.add(key)
+        extra.append(
+            (
+                f"std::thread::sleep (via `{alias}`)",
+                re.compile(rf"(?<!::)\b{re.escape(alias)}::sleep\s*\("),
+            )
+        )
+
+    for m in _USE_STD_FS_MOD_RE.finditer(masked):
+        _add_fs_mod_alias(m.group(1) or "fs")
+
+    for m in _USE_STD_THREAD_MOD_RE.finditer(masked):
+        _add_thread_mod_alias(m.group(1) or "thread")
+
+    for m in _USE_STD_GROUP_RE.finditer(masked):
+        for raw_part in m.group(1).split(","):
+            part = raw_part.strip()
+            as_m = re.match(r"^(fs|thread)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$", part)
+            if not as_m:
+                continue
+            orig, alias = as_m.group(1), as_m.group(2) or as_m.group(1)
+            if orig == "fs":
+                _add_fs_mod_alias(alias)
+            elif orig == "thread":
+                _add_thread_mod_alias(alias)
 
     for m in _USE_STD_FS_ITEMS_RE.finditer(masked):
         raw_items = m.group(1).strip()
@@ -367,21 +702,49 @@ def _collect_imported_blocking_patterns(masked: str) -> list[tuple[str, re.Patte
         else:
             parts = [raw_items]
         for part in parts:
-            as_m = re.match(r"^([a-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$", part)
+            as_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$", part)
             if not as_m:
                 continue
             orig, alias = as_m.group(1), as_m.group(2) or as_m.group(1)
             if orig == "self":
+                _add_fs_mod_alias(alias if alias != "self" else "fs")
                 continue
-            key = f"use_fn:{alias}"
-            if key not in seen_labels:
-                seen_labels.add(key)
-                extra.append(
-                    (
-                        f"std::fs::{orig} (via `use`)",
-                        re.compile(rf"(?<!::)(?<!\.)\b{re.escape(alias)}\s*\("),
+            if orig == "File":
+                if alias == "File" and has_tokio_file:
+                    continue
+                key = f"use_file:{alias}"
+                if key not in seen_labels:
+                    seen_labels.add(key)
+                    extra.append(
+                        (
+                            f"std::fs::File (via `{alias}`)",
+                            re.compile(rf"(?<!::)\b{re.escape(alias)}::(?:open|create|create_new|options)\s*\("),
+                        )
                     )
-                )
+                continue
+            if orig == "OpenOptions":
+                if alias == "OpenOptions" and has_tokio_open_options:
+                    continue
+                key = f"use_open_options:{alias}"
+                if key not in seen_labels:
+                    seen_labels.add(key)
+                    extra.append(
+                        (
+                            f"std::fs::OpenOptions (via `{alias}`)",
+                            re.compile(rf"(?<!::)\b{re.escape(alias)}::new\s*\("),
+                        )
+                    )
+                continue
+            if orig[0].islower():
+                key = f"use_fn:{alias}"
+                if key not in seen_labels:
+                    seen_labels.add(key)
+                    extra.append(
+                        (
+                            f"std::fs::{orig} (via `use`)",
+                            re.compile(rf"(?<!::)(?<!\.)\b{re.escape(alias)}\s*\("),
+                        )
+                    )
 
     for m in _USE_STD_THREAD_SLEEP_RE.finditer(masked):
         alias = m.group(1) or m.group(2) or "sleep"
@@ -392,6 +755,34 @@ def _collect_imported_blocking_patterns(masked: str) -> list[tuple[str, re.Patte
                 (
                     "std::thread::sleep (via `use`)",
                     re.compile(rf"(?<!::)(?<!\.)\b{re.escape(alias)}\s*\("),
+                )
+            )
+
+    for m in _USE_STD_PROCESS_CMD_RE.finditer(masked):
+        alias = m.group(1) or m.group(2) or "Command"
+        if alias == "Command" and has_tokio_cmd:
+            continue
+        key = f"use_cmd:{alias}"
+        if key not in seen_labels:
+            seen_labels.add(key)
+            extra.append(
+                (
+                    f"std::process::Command (via `{alias}`)",
+                    re.compile(rf"(?<!::)\b{re.escape(alias)}::new\s*\("),
+                )
+            )
+
+    for m in _USE_STD_NET_TCP_RE.finditer(masked):
+        alias = m.group(1) or m.group(2) or "TcpStream"
+        if alias == "TcpStream" and has_tokio_tcp:
+            continue
+        key = f"use_tcp:{alias}"
+        if key not in seen_labels:
+            seen_labels.add(key)
+            extra.append(
+                (
+                    f"std::net::TcpStream::connect (via `{alias}`)",
+                    re.compile(rf"(?<!::)\b{re.escape(alias)}::connect\s*\("),
                 )
             )
 
@@ -412,6 +803,200 @@ def _collect_nested_sync_fn_spans(masked: str, body_start: int, body_end: int) -
             end = find_matching_brace(masked, brace)
             spans.append((brace, end + 1))
     return spans
+
+
+def _is_tokio_converted_open_options(masked: str, match_start: int, scope_end: int) -> bool:
+    """Return True if an `OpenOptions::new()` is converted to `tokio::fs::OpenOptions`."""
+    prefix = masked[max(0, match_start - 48) : match_start]
+    if re.search(r"(?:tokio::fs::)?OpenOptions::(?:from|from_std)\s*\(\s*$", prefix):
+        return True
+    # Check `let [mut] <var> = ...OpenOptions::new()` followed by `tokio::fs::OpenOptions::from(<var>)`
+    let_m = re.search(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*$", prefix)
+    if let_m:
+        var = let_m.group(1)
+        rest = masked[match_start : scope_end + 1]
+        if re.search(
+            rf"\b(?:tokio::fs::)?OpenOptions::(?:from|from_std)\s*\(\s*{re.escape(var)}\s*\)",
+            rest,
+        ):
+            return True
+    return False
+
+
+def _is_dev_null_file_open(source: str, match_text: str, open_paren_offset: int) -> bool:
+    """Return True for `File::open("/dev/null")` or `File::open("NUL")`."""
+    if not match_text.rstrip("(").rstrip().endswith("::open"):
+        return False
+    return bool(_DEV_NULL_OPEN_RE.match(source, open_paren_offset + 1))
+
+
+def _normalize_pg006_path(expr: str) -> str | None:
+    """Normalize a Rust path expression for PG006 equality matching."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    s = re.sub(r"^&(?:mut\s+)?", "", s).strip()
+    while True:
+        new_s = re.sub(r"\.(?:as_path|as_ref|to_path_buf|clone)\s*\(\s*\)\s*$", "", s).strip()
+        if new_s == s:
+            break
+        s = new_s
+    if not _PG006_NORM_PATH_RE.match(s):
+        return None
+    return s
+
+
+def _positive_exists_early_exit_end(
+    masked: str,
+    probe_start: int,
+    probe_end: int,
+    scope_end: int,
+) -> int | None:
+    """Guard (a): return the closing brace offset of `if path.exists() { ... return|continue|break|bail! ... }`
+    so opens *after* that early-exit block are skipped while opens *inside* the `if` body still trigger.
+    """
+    prefix = masked[max(0, probe_start - 32) : probe_start]
+    if not re.search(r"\bif\s+$", prefix):
+        return None
+    if re.search(r"!\s*$", prefix):
+        return None
+    pos = probe_end
+    n = min(len(masked), scope_end + 1)
+    while pos < n and masked[pos] not in "{;":
+        pos += 1
+    if pos >= n or masked[pos] != "{":
+        return None
+    close_b = find_matching_brace(masked, pos)
+    if_body = masked[pos + 1 : close_b]
+    if _PG006_EARLY_EXIT_RE.search(if_body):
+        return close_b
+    return None
+
+
+def _scan_pg006_double_scans(
+    source: str,
+    masked: str,
+    rel_path: str,
+    lines: list[str],
+    is_strictly_test_only: Any,
+    allow_in_cfg_test: bool,
+) -> list[Finding]:
+    """PG006: detect intra-function stat-then-open double-scans within 0..=15 lines."""
+    if "exists" not in masked and "is_file" not in masked and "is_dir" not in masked:
+        return []
+    out: list[Finding] = []
+    seen: set[tuple[int, str]] = set()
+
+    def _snippet(line_no: int) -> str:
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()
+        return ""
+
+    for fn_m in _ANY_FN_RE.finditer(masked):
+        if allow_in_cfg_test and is_strictly_test_only(fn_m.start()):
+            continue
+        brace_pos = find_fn_body_brace(masked, fn_m.end())
+        if brace_pos == -1:
+            continue
+        body_end = find_matching_brace(masked, brace_pos)
+        body = masked[brace_pos : body_end + 1]
+
+        # Collect candidate probes: (abs_start, abs_end, line_no, norm_path, probe_label, early_exit_end)
+        probes: list[tuple[int, int, int, str, str, int | None]] = []
+        for pm in _PG006_METHOD_PROBE_RE.finditer(body):
+            abs_start = brace_pos + pm.start()
+            abs_end = brace_pos + pm.end()
+            if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                continue
+            recv = pm.group("recv")
+            method = pm.group("method")
+            norm = _normalize_pg006_path(recv)
+            if not norm:
+                continue
+            # Guard (c): Metadata / FileType receiver guard
+            last_seg = norm.rsplit(".", 1)[-1].lower()
+            if (
+                last_seg in _PG006_METADATA_RECEIVERS
+                or "metadata" in last_seg
+                or "file_type" in last_seg
+            ):
+                continue
+            line_no, _ = offset_to_line_col(source, abs_start)
+            line_txt = _snippet(line_no)
+            if _PG006_METADATA_CHAIN_RE.search(line_txt):
+                continue
+            early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
+            probes.append((abs_start, abs_end, line_no, norm, f".{method}()", early_exit_end))
+
+        for pm in _PG006_FN_PROBE_RE.finditer(body):
+            abs_start = brace_pos + pm.start()
+            abs_end = brace_pos + pm.end()
+            if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                continue
+            norm = _normalize_pg006_path(pm.group("arg"))
+            if not norm:
+                continue
+            early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
+            line_no, _ = offset_to_line_col(source, abs_start)
+            probes.append(
+                (abs_start, abs_end, line_no, norm, f"fs::{pm.group('method')}()", early_exit_end)
+            )
+
+        if not probes:
+            continue
+
+        # Collect candidate opens/reads: (abs_start, line_no, norm_path, open_label)
+        opens: list[tuple[int, int, str, str]] = []
+        for om in _PG006_OPEN_RE.finditer(body):
+            abs_start = brace_pos + om.start()
+            norm = _normalize_pg006_path(om.group("arg"))
+            if not norm:
+                continue
+            line_no, _ = offset_to_line_col(source, abs_start)
+            op_name = om.group("fs_fn") or f"File::{om.group('file_fn')}"
+            opens.append((abs_start, line_no, norm, op_name))
+
+        if not opens:
+            continue
+
+        for p_start, p_end, p_line, p_path, p_label, early_exit_end in probes:
+            if (p_line, p_path) in seen:
+                continue
+            for o_start, o_line, o_path, o_label in opens:
+                if o_start <= p_end:
+                    continue
+                if o_path != p_path:
+                    continue
+                if o_line - p_line > 15:
+                    continue
+                # Guard (a): positive-exists early-exit guard applies to opens AFTER the early-exit block
+                if early_exit_end is not None and o_start > early_exit_end:
+                    continue
+                # Guard (b): intervening mutation guard
+                between = masked[p_end:o_start]
+                if _PG006_MUTATION_RE.search(between):
+                    break
+                seen.add((p_line, p_path))
+                _, p_col = offset_to_line_col(source, p_start)
+                out.append(
+                    Finding(
+                        rule_id=RULE_STAT_OPEN_DOUBLE_SCAN,
+                        severity="warning",
+                        file=rel_path,
+                        line=p_line,
+                        column=p_col,
+                        message=(
+                            f"TOCTOU stat-then-open double-scan on `{p_path}`: "
+                            f"`{p_label}` followed by `{o_label}` at line {o_line} "
+                            "(open/read directly and handle ErrorKind::NotFound)"
+                        ),
+                        snippet=_snippet(p_line),
+                        in_cfg_test=False,
+                    )
+                )
+                break
+
+    return out
 
 
 def scan_rust_source(
@@ -466,7 +1051,7 @@ def scan_rust_source(
         # Strictly test-only iff `And(*stack, Not(test))` is UNSAT
         return not prod_cache[stack]
 
-    # Collect off-executor closure spans (spawn_blocking, block_in_place, std::thread::spawn/scope/Builder::spawn).
+    # Collect off-executor closure spans (spawn_blocking, block_in_place, std::thread::*, wrappers).
     off_executor_spans = _collect_off_executor_spans(masked)
 
     all_blocking_patterns = list(_BLOCKING_PATTERNS) + _collect_imported_blocking_patterns(masked)
@@ -496,6 +1081,7 @@ def scan_rust_source(
         for label, pat in all_blocking_patterns:
             for bm in pat.finditer(body):
                 abs_off = brace_pos + bm.start()
+                abs_end = brace_pos + bm.end()
                 if (abs_off, label) in seen_blocking_offsets:
                     continue
                 if _in_any_span(abs_off, off_executor_spans):
@@ -503,6 +1089,15 @@ def scan_rust_source(
                 if _in_any_span(abs_off, nested_sync_spans):
                     continue
                 if _is_strictly_test_only(abs_off) and config.hygiene.allow_in_cfg_test:
+                    continue
+                # Post-match guard for blocking Path methods: reject async `.await` methods
+                if label.startswith("Path::") and _AWAIT_SUFFIX_RE.match(masked, abs_end):
+                    continue
+                # Precision guard for OpenOptions::new(): skip if converted to tokio::fs::OpenOptions
+                if "OpenOptions" in label and _is_tokio_converted_open_options(masked, abs_off, body_end):
+                    continue
+                # Allowlist non-blocking pseudo-device opens: File::open("/dev/null" | "NUL")
+                if "File" in label and _is_dev_null_file_open(source, bm.group(0), abs_end - 1):
                     continue
                 seen_blocking_offsets.add((abs_off, label))
                 line, col = offset_to_line_col(source, abs_off)
@@ -593,8 +1188,74 @@ def scan_rust_source(
                 )
             )
 
+    # 5. PG006: Intra-function TOCTOU stat-then-open double-scan
+    findings.extend(
+        _scan_pg006_double_scans(
+            source,
+            masked,
+            rel_path,
+            lines,
+            _is_strictly_test_only,
+            config.hygiene.allow_in_cfg_test,
+        )
+    )
+
     findings.sort(key=lambda f: (f.line, f.column, f.rule_id))
     return findings
+
+
+def _collect_cfg_test_mod_paths(
+    rs_files: list[Path],
+    *,
+    force_heuristic_cfg: bool = False,
+) -> tuple[set[Path], set[Path]]:
+    """Pre-scan `lib.rs`/`main.rs`/`mod.rs` for `#[cfg(test)] mod <ident>;` declarations.
+
+    Returns `(skip_files, skip_dirs)` of sibling `<ident>.rs` files and `<ident>/` directories
+    that are only compiled under `#[cfg(test)]`.
+    """
+    skip_files: set[Path] = set()
+    skip_dirs: set[Path] = set()
+
+    for fp in rs_files:
+        if fp.name not in ("lib.rs", "main.rs", "mod.rs"):
+            continue
+        try:
+            src = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "mod " not in src or "test" not in src:
+            continue
+        masked = mask_rust_comments_and_strings(src)
+        explicit_test_spans, cfg_spans = _collect_attribute_scopes(src, masked)
+        for m in _MOD_DECL_RE.finditer(masked):
+            off = m.start()
+            is_test = _in_any_span(off, explicit_test_spans)
+            if not is_test:
+                stack = _enclosing_cfg_stack(off, cfg_spans)
+                if stack:
+                    res = check_production_reachable(stack, force_heuristic=force_heuristic_cfg)
+                    is_test = not res.satisfiable
+            if is_test:
+                ident = m.group(1)
+                parent = fp.parent
+                skip_files.add((parent / f"{ident}.rs").resolve())
+                skip_dirs.add((parent / ident).resolve())
+
+    return skip_files, skip_dirs
+
+
+def _is_under_cfg_test_mod(fp: Path, skip_files: set[Path], skip_dirs: set[Path]) -> bool:
+    if not skip_files and not skip_dirs:
+        return False
+    resolved = fp.resolve()
+    if resolved in skip_files:
+        return True
+    if skip_dirs:
+        for parent in resolved.parents:
+            if parent in skip_dirs:
+                return True
+    return False
 
 
 def _resolve_git_toplevel(repo_dir: Path) -> Path:
@@ -693,6 +1354,24 @@ def run_hygiene(
     if git_diff:
         git_top = _resolve_git_toplevel(repo_root)
         added_lines, removed_text, added_text = _parse_git_diff(git_top, git_ref)
+        skip_mod_files: set[Path] = set()
+        skip_mod_dirs: set[Path] = set()
+        if target_path.is_dir() and cfg.hygiene.allow_in_cfg_test and not include_tests:
+            parent_candidates: list[Path] = []
+            for rel_file in added_lines:
+                if rel_file.endswith(".rs"):
+                    fp = (git_top / rel_file).resolve()
+                    for anc in (fp.parent, fp.parent.parent):
+                        for name in ("lib.rs", "main.rs", "mod.rs"):
+                            cand = anc / name
+                            if cand.is_file():
+                                parent_candidates.append(cand)
+            if parent_candidates:
+                skip_mod_files, skip_mod_dirs = _collect_cfg_test_mod_paths(
+                    list(dict.fromkeys(parent_candidates)),
+                    force_heuristic_cfg=force_heuristic_cfg,
+                )
+
         for rel_file, changed_line_set in sorted(added_lines.items()):
             if not rel_file.endswith(".rs"):
                 continue
@@ -705,6 +1384,8 @@ def run_hygiene(
                 except ValueError:
                     continue
                 if not include_tests and _is_test_or_example_path(display_rel):
+                    continue
+                if _is_under_cfg_test_mod(full_path, skip_mod_files, skip_mod_dirs):
                     continue
             else:
                 if full_path != target_path:
@@ -752,9 +1433,17 @@ def run_hygiene(
             rs_files = [target_path]
         else:
             rs_files = sorted(target_path.rglob("*.rs"))
+        skip_mod_files = set()
+        skip_mod_dirs = set()
+        if target_path.is_dir() and cfg.hygiene.allow_in_cfg_test and not include_tests:
+            skip_mod_files, skip_mod_dirs = _collect_cfg_test_mod_paths(
+                rs_files, force_heuristic_cfg=force_heuristic_cfg
+            )
         for fp in rs_files:
             rel = str(fp.relative_to(repo_root)).replace("\\", "/")
             if target_path.is_dir() and not include_tests and _is_test_or_example_path(rel):
+                continue
+            if target_path.is_dir() and _is_under_cfg_test_mod(fp, skip_mod_files, skip_mod_dirs):
                 continue
             if matches_any_glob(rel, cfg.hygiene.ignore_globs):
                 continue

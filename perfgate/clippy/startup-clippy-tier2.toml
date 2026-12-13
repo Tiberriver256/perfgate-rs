@@ -1,0 +1,32 @@
+# Tier 2 strict per-crate `clippy.toml` `disallowed-methods` snippet.
+#
+# Full strict `std::fs` + `std::path::Path` + Tier 1 rules intended for
+# per-crate adoption in latency-sensitive async startup crates.
+# Merge with any existing workspace `clippy.toml` entries before placing in
+# a crate's local `clippy.toml`, and run against production targets:
+#   cargo clippy -p <startup-crate> --lib --bins -- -D clippy::disallowed_methods
+
+disallowed-methods = [
+  # Tier 1: workspace-root-safe blocking primitives
+  { path = "std::thread::sleep", reason = "Blocks executor thread; use tokio::time::sleep in async code." },
+  { path = "std::process::Command::spawn", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::process::Command::output", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::process::Command::status", reason = "Synchronous subprocess spawn on startup path incurs process-creation and endpoint-security latency; use tokio::process::Command or defer." },
+  { path = "std::net::TcpStream::connect", reason = "Blocking network connect on startup path; use tokio::net::TcpStream::connect." },
+
+  # Tier 2: strict synchronous filesystem & Path stat probes for startup crates
+  { path = "std::fs::read", reason = "Blocking filesystem read on async/startup path; use tokio::fs::read or spawn_blocking, or annotate with #[allow(clippy::disallowed_methods)] with justification." },
+  { path = "std::fs::read_to_string", reason = "Blocking filesystem read on async/startup path; use tokio::fs::read_to_string or spawn_blocking." },
+  { path = "std::fs::read_dir", reason = "Blocking directory walk on startup path; triggers endpoint-security scan bursts. Use tokio::fs::read_dir or defer off the critical path." },
+  { path = "std::fs::metadata", reason = "Blocking stat() before open() causes double AV scans; open the file directly or use tokio::fs::metadata." },
+  { path = "std::fs::symlink_metadata", reason = "Blocking lstat() on startup path; use tokio::fs::symlink_metadata or open directly." },
+  { path = "std::fs::canonicalize", reason = "Blocking path resolution walks every path component; avoid on hot startup paths or use tokio::fs::canonicalize." },
+  { path = "std::fs::File::open", reason = "Blocking File::open on async/startup path; use tokio::fs::File::open or spawn_blocking." },
+  { path = "std::fs::OpenOptions::open", reason = "Blocking OpenOptions::open on async/startup path; use tokio::fs::OpenOptions::open or spawn_blocking." },
+  { path = "std::path::Path::exists", reason = "Synchronous stat() probe before open() triggers redundant AV scans (double-scan); open directly and handle NotFound." },
+  { path = "std::path::Path::is_file", reason = "Synchronous stat() probe before open() triggers redundant AV scans; open directly or inspect File::metadata()." },
+  { path = "std::path::Path::is_dir", reason = "Synchronous stat() probe on startup path triggers redundant AV scans; open directory directly or use tokio::fs." },
+  { path = "std::path::Path::metadata", reason = "Synchronous stat() on startup path; prefer File::metadata() on an already-opened handle or tokio::fs::metadata." },
+  { path = "std::path::Path::symlink_metadata", reason = "Synchronous lstat() on startup path; prefer tokio::fs::symlink_metadata." },
+  { path = "std::path::Path::canonicalize", reason = "Synchronous canonicalize() walks every path component; prefer tokio::fs::canonicalize or offload." },
+]
