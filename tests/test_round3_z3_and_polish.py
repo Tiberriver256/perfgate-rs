@@ -14,6 +14,7 @@ from perfgate.config import PerfGateConfig
 class TestRound3Z3AndPolish(unittest.TestCase):
     # --- A.1 Real Z3 Symbolic #[cfg(...)] Satisfiability ---
 
+    @unittest.skipUnless(cfg_smt.active_cfg_solver_name() == "z3", "requires optional smt extra (z3-solver)")
     def test_cfg_smt_z3_windows_satisfiability_and_witness(self) -> None:
         self.assertEqual(cfg_smt.active_cfg_solver_name(), "z3")
 
@@ -41,6 +42,7 @@ class TestRound3Z3AndPolish(unittest.TestCase):
         p_bench = cfg_smt.check_production_reachable(['any(test, feature = "bench")'])
         self.assertTrue(p_bench.satisfiable)  # feature="bench" & !test is SAT!
 
+    @unittest.skipUnless(cfg_smt.active_cfg_solver_name() == "z3", "requires optional smt extra (z3-solver)")
     def test_hygiene_uses_z3_cfg_smt_and_reports_solver_and_witness(self) -> None:
         src = """
 #[cfg(all(unix, not(target_os = "windows")))]
@@ -94,6 +96,10 @@ pub async fn bench_reachable() {
 
     # --- A.2 Real Z3 Optimizer & UNSAT Core in patch_dp ---
 
+    @unittest.skipUnless(
+        patch_dp._HAS_Z3 and patch_dp._HAS_SCIPY_MILP,
+        "requires optional smt and milp extras (z3-solver, scipy)",
+    )
     def test_patch_dp_z3_verifier_both_and_unsat_core(self) -> None:
         prob = patch_dp.PatchProblem(
             patches=(

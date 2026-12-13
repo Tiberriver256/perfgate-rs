@@ -444,8 +444,83 @@ def _to_statement_records(raw_stmts: list[tuple[int, str]]) -> tuple[StatementRe
     return tuple(records)
 
 
+_MOD_OR_IMPL_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:mod|impl)\b"
+)
+_INNER_TEST_ATTR_RE = re.compile(r"#!\[cfg\([^\]]*\btest\b[^\]]*\)\]")
+
+
+def _has_preceding_test_attr_fallback(source: str, masked: str, pos: int) -> bool:
+    """Return True if any outer attribute immediately before `pos` marks a test item."""
+    cur = pos
+    while cur > 0:
+        while cur > 0 and masked[cur - 1].isspace():
+            cur -= 1
+        if cur <= 0 or masked[cur - 1] != "]":
+            break
+        depth = 0
+        j = cur - 1
+        while j >= 0:
+            ch = masked[j]
+            if ch == "]":
+                depth += 1
+            elif ch == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 1 or masked[j] != "[" or masked[j - 1] != "#":
+            break
+        attr_text = source[j - 1 : cur]
+        if _is_test_attr_text(attr_text):
+            return True
+        cur = j - 1
+    return False
+
+
+def _find_test_block_ranges_fallback(source: str, masked: str) -> list[tuple[int, int]]:
+    """Find `(brace_open, brace_close)` spans of `mod` / `impl` blocks gated by test attrs."""
+    ranges: list[tuple[int, int]] = []
+    n = len(masked)
+    for mm in _MOD_OR_IMPL_RE.finditer(masked):
+        outer_test = _has_preceding_test_attr_fallback(source, masked, mm.start())
+        i = mm.end()
+        depth_p = 0
+        depth_b = 0
+        depth_a = 0
+        brace = -1
+        while i < n:
+            ch = masked[i]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                depth_p = max(0, depth_p - 1)
+            elif ch == "[":
+                depth_b += 1
+            elif ch == "]":
+                depth_b = max(0, depth_b - 1)
+            elif ch == "<":
+                depth_a += 1
+            elif ch == ">":
+                depth_a = max(0, depth_a - 1)
+            elif depth_p == 0 and depth_b == 0 and depth_a == 0:
+                if ch == "{":
+                    brace = i
+                    break
+                if ch == ";":
+                    break
+            i += 1
+        if brace == -1:
+            continue
+        end = find_matching_brace(masked, brace)
+        if outer_test or _INNER_TEST_ATTR_RE.search(masked[brace + 1 : end]):
+            ranges.append((brace, end))
+    return ranges
+
+
 def _extract_function_blocks_fallback(source: str) -> list[FunctionBlock]:
     masked = mask_rust_comments_and_strings(source)
+    test_ranges = _find_test_block_ranges_fallback(source, masked)
     out: list[FunctionBlock] = []
     for m in _FN_DECL_RE.finditer(masked):
         brace = find_fn_body_brace(masked, m.end())
@@ -454,6 +529,9 @@ def _extract_function_blocks_fallback(source: str) -> list[FunctionBlock]:
         end = find_matching_brace(masked, brace)
         fn_name = m.group("name")
         is_async = bool(m.group("async"))
+        is_test = any(lo <= m.start() <= hi for lo, hi in test_ranges) or _has_preceding_test_attr_fallback(
+            source, masked, m.start()
+        )
         paren_open = masked.find("(", m.end(), brace)
         immut_params: frozenset[str] = frozenset()
         if paren_open != -1:
@@ -468,7 +546,7 @@ def _extract_function_blocks_fallback(source: str) -> list[FunctionBlock]:
                 statements=stmts,
                 immutable_ref_params=immut_params,
                 is_async=is_async,
-                is_test=False,
+                is_test=is_test,
             )
         )
         # Also extract nested `async { ... }` / `async move { ... }` blocks
@@ -486,7 +564,7 @@ def _extract_function_blocks_fallback(source: str) -> list[FunctionBlock]:
                         statements=ab_stmts,
                         immutable_ref_params=immut_params,
                         is_async=True,
-                        is_test=False,
+                        is_test=is_test,
                     )
                 )
     return out

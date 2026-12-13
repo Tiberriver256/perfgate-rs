@@ -40,7 +40,12 @@ class TestPatchDP(unittest.TestCase):
         self.assertTrue(dp_sol["primal_feasible"])
 
         cert = patch_dp.verify_optimality_certificate(prob, dp_sol)
-        self.assertEqual(cert["verification_method"], "independent_milp_highs")
+        expected_method = (
+            "independent_milp_highs"
+            if patch_dp._HAS_SCIPY_MILP
+            else ("independent_smt_z3" if patch_dp._HAS_Z3 else "independent_exact_enum")
+        )
+        self.assertEqual(cert["verification_method"], expected_method)
         self.assertTrue(cert["verified_optimal"])
         self.assertAlmostEqual(cert["gap"], 0.0, places=6)
         self.assertAlmostEqual(cert["dp_objective"], cert["independent_objective"], places=6)
@@ -74,7 +79,12 @@ class TestPatchDP(unittest.TestCase):
         self.assertEqual(sol_s["selected_patches"], ["b"])
         self.assertAlmostEqual(sol_s["dp_objective"], 15.0, places=6)
         cert_s = patch_dp.verify_optimality_certificate(self_prob, sol_s)
-        self.assertEqual(cert_s["verification_method"], "independent_milp_highs")
+        expected_method = (
+            "independent_milp_highs"
+            if patch_dp._HAS_SCIPY_MILP
+            else ("independent_smt_z3" if patch_dp._HAS_Z3 else "independent_exact_enum")
+        )
+        self.assertEqual(cert_s["verification_method"], expected_method)
         self.assertTrue(cert_s["verified_optimal"])
 
     def test_validation_rejects_duplicate_ids_negative_cost_and_nan(self) -> None:

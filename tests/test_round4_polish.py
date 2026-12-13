@@ -64,6 +64,7 @@ pub async fn prod_fn() {
         res = cfg_smt.check_windows_reachable(['all(target_os = "windows", target_family = "wasm")'])
         self.assertFalse(res.satisfiable)
 
+    @unittest.skipUnless(cfg_smt.active_cfg_solver_name() == "z3", "requires optional smt extra (z3-solver)")
     def test_cfg_smt_witness_collects_all_features_sorted(self) -> None:
         res = cfg_smt.check_windows_reachable(['all(feature = "z_feat", feature = "a_feat")'])
         self.assertTrue(res.satisfiable)
@@ -72,6 +73,7 @@ pub async fn prod_fn() {
 
     # --- Expert #3: patch_dp _verify_via_z3 n == 0 with negative budget ---
 
+    @unittest.skipUnless(patch_dp._HAS_Z3, "requires optional smt extra (z3-solver)")
     def test_patch_dp_verify_via_z3_empty_negative_budget(self) -> None:
         prob = patch_dp.PatchProblem(patches=(), max_cost=-1)
         res_z3 = patch_dp._verify_via_z3(prob)

@@ -150,6 +150,7 @@ mod tests {
         self.assertEqual(len(res_with_tests["candidates"]), 2)
 
     # 4. patch_dp.py & cli.py: minimal UNSAT core + human-mode --explain-required fix
+    @unittest.skipUnless(patch_dp._HAS_Z3, "requires optional smt extra (z3-solver)")
     def test_patch_dp_minimal_unsat_core_and_cli_human_explain_required(self) -> None:
         prob_dict = {
             "patches": [
