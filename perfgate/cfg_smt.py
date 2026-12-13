@@ -374,6 +374,8 @@ def _solve_with_z3(
         solver.add(v_windows)
     elif extra_goal == "not_test":
         solver.add(z3.Not(v_test))
+    elif extra_goal == "joint":
+        pass
     else:
         raise ValueError(f"Unknown cfg goal: {extra_goal}")
 
@@ -522,3 +524,73 @@ def check_production_reachable(
     sat = not any(v is False for v in vals)
     witness = {"test": False} if sat else None
     return CfgCheckResult(satisfiable=sat, solver="heuristic", witness=witness)
+
+
+def _eval_heuristic_joint(nodes: Sequence[CfgNode]) -> bool:
+    """Best-effort pure-Python joint satisfiability check across cfg nodes."""
+    pos_atoms: set[str] = set()
+    neg_atoms: set[str] = set()
+    pos_os: set[str] = set()
+    neg_os: set[str] = set()
+
+    def _collect_top(node: CfgNode) -> bool:
+        if isinstance(node, CfgFalse):
+            return False
+        if isinstance(node, CfgAtom):
+            pos_atoms.add(node.name)
+            if node.name == "windows":
+                pos_os.add("windows")
+        elif isinstance(node, CfgKeyValue):
+            if node.key == "target_os":
+                pos_os.add(node.value)
+            elif node.key == "target_family":
+                pos_atoms.add(node.value)
+        elif isinstance(node, CfgNot):
+            ch = node.child
+            if isinstance(ch, CfgAtom):
+                neg_atoms.add(ch.name)
+            elif isinstance(ch, CfgKeyValue) and ch.key == "target_os":
+                neg_os.add(ch.value)
+            elif isinstance(ch, CfgKeyValue) and ch.key == "target_family":
+                neg_atoms.add(ch.value)
+        elif isinstance(node, CfgAll):
+            for c in node.children:
+                if not _collect_top(c):
+                    return False
+        return True
+
+    for n in nodes:
+        if not _collect_top(n):
+            return False
+    if pos_atoms & neg_atoms:
+        return False
+    if pos_os & neg_os:
+        return False
+    if "unix" in pos_atoms and "windows" in pos_atoms:
+        return False
+    if len(pos_os) > 1:
+        return False
+    if "unix" in pos_atoms and "windows" in pos_os:
+        return False
+    if "windows" in pos_atoms and any(o in UNIX_TARGET_OS for o in pos_os):
+        return False
+    return True
+
+
+def check_joint_satisfiable(
+    cfg_exprs: Sequence[str],
+    *,
+    force_heuristic: bool = False,
+) -> CfgCheckResult:
+    """Prove whether `And(*cfg_exprs)` is jointly satisfiable (e.g. `unix` and `windows` => UNSAT)."""
+    if not cfg_exprs:
+        return CfgCheckResult(
+            satisfiable=True,
+            solver=active_cfg_solver_name(force_heuristic=force_heuristic),
+            witness=None,
+        )
+    if HAS_Z3 and not force_heuristic:
+        return _solve_with_z3_cached(_normalize_cfg_exprs(cfg_exprs), "joint")
+    nodes = [parse_cfg_expr(e) for e in cfg_exprs]
+    sat = _eval_heuristic_joint(nodes)
+    return CfgCheckResult(satisfiable=sat, solver="heuristic", witness={} if sat else None)

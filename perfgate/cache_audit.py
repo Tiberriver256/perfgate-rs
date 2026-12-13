@@ -14,11 +14,13 @@ ZERO Z3 / ZERO formal-proof theater:
       borrows, or filesystem/env mutations touching any identifier in `expr`
     - Unanalyzed cross-function callees between repeated calls
 
-  By default, skips `#[cfg(test)]` functions/modules, ignores trivial constructors
-  and accessors (`Some`, `Ok`, `Err`, `Vec::new`, `Default::default`, `.clone()`,
-  `.to_string()`, `.as_ref()`, `.iter()`, `.len()`), and targets I/O, config, git,
-  and async sinks (pass `include_all_calls=True` / `--include-all-calls` to audit
-  all call expressions).
+  By default, skips `#[cfg(test)]` functions/modules, tracks disjoint `if let` /
+  `while let` / `match` pattern binding scopes so distinct variables with the
+  same name in separate branches are not paired as duplicates, ignores trivial
+  constructors and accessors (`Some`, `Ok`, `Err`, `Vec::new`, `Default::default`,
+  `.clone()`, `.to_string()`, `.as_ref()`, `.iter()`, `.len()`), and targets I/O,
+  config, git, and async sinks (pass `include_all_calls=True` / `--include-all-calls`
+  to audit all call expressions).
 """
 
 from __future__ import annotations
@@ -187,21 +189,134 @@ def _extract_ts_functions_with_calls(
     source: str,
     *,
     include_tests: bool = False,
-) -> list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str]]]]:
-    """Use tree-sitter-rust to extract `(fn_name, stmts, [(stmt_idx, call_line, expr), ...])`."""
+) -> list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str, tuple[tuple[str, int], ...]]]]]:
+    """Use tree-sitter-rust to extract `(fn_name, stmts, [(stmt_idx, call_line, expr, scope_sig), ...])`.
+
+    Tracks disjoint `if let` / `while let` / `match` pattern binding scopes so two distinct
+    variables sharing the same name (e.g. `path` in two separate `if let Some(path) = ...`
+    blocks) are assigned distinct scope signatures and never paired as duplicate calls.
+    """
     lang = tree_sitter.Language(tree_sitter_rust.language())
     parser = tree_sitter.Parser(lang)
     src_bytes = source.encode("utf-8")
     tree = parser.parse(src_bytes)
-    out: list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str]]]] = []
+    out: list[tuple[str, list[tuple[int, str]], list[tuple[int, int, str, tuple[tuple[str, int], ...]]]]] = []
+    scope_counter = 0
+
+    def _next_scope_id() -> int:
+        nonlocal scope_counter
+        scope_counter += 1
+        return scope_counter
 
     def _text(node: Any) -> str:
         return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
-    def _collect_calls(node: Any, stmt_idx: int, calls_out: list[tuple[int, int, str]]) -> None:
+    def _collect_pattern_idents(pat_node: Any) -> set[str]:
+        """Extract bound lowercase variable identifiers from a tree-sitter Rust pattern node."""
+        bound: set[str] = set()
+        if pat_node is None:
+            return bound
+        ntype = pat_node.type
+        if ntype == "identifier":
+            # Skip path segments or struct field names; only take binding identifiers
+            parent = pat_node.parent
+            if parent is not None and parent.type in ("scoped_identifier", "field_pattern"):
+                if parent.type == "field_pattern" and parent.child_by_field_name("pattern") is None:
+                    # Shorthand `Foo { bar }` binds `bar`
+                    tok = _text(pat_node)
+                    if tok and tok != "_" and not tok[0].isupper() and tok not in RUST_KEYWORDS:
+                        bound.add(tok)
+                return bound
+            tok = _text(pat_node)
+            if tok and tok != "_" and not tok[0].isupper() and tok not in RUST_KEYWORDS:
+                bound.add(tok)
+            return bound
+        if ntype in ("scoped_identifier", "type_identifier"):
+            return bound
+        for ch in pat_node.children:
+            bound.update(_collect_pattern_idents(ch))
+        return bound
+
+    def _scope_sig_for_expr(raw_expr: str, bound_scopes: dict[str, int]) -> tuple[tuple[str, int], ...]:
+        if not bound_scopes:
+            return ()
+        masked = mask_rust_comments_and_strings(raw_expr)
+        idents = {tok for tok in IDENT_RE.findall(masked) if tok not in RUST_KEYWORDS}
+        matched = [(ident, bound_scopes[ident]) for ident in idents if ident in bound_scopes]
+        if not matched:
+            return ()
+        matched.sort()
+        return tuple(matched)
+
+    def _collect_calls(
+        node: Any,
+        stmt_idx: int,
+        calls_out: list[tuple[int, int, str, tuple[tuple[str, int], ...]]],
+        bound_scopes: dict[str, int],
+    ) -> None:
         ntype = node.type
         if ntype in ("attribute_item", "inner_attribute_item", "function_item"):
             return
+
+        if ntype in ("if_expression", "while_expression"):
+            cond = node.child_by_field_name("condition")
+            conseq = node.child_by_field_name("consequence")
+            alt = node.child_by_field_name("alternative")
+            inner_scopes = dict(bound_scopes)
+            if cond is not None:
+                if cond.type == "let_condition":
+                    val_node = cond.child_by_field_name("value")
+                    pat_node = cond.child_by_field_name("pattern")
+                    if val_node is not None:
+                        _collect_calls(val_node, stmt_idx, calls_out, bound_scopes)
+                    bound_vars = _collect_pattern_idents(pat_node)
+                    if bound_vars:
+                        sid = _next_scope_id()
+                        for v in bound_vars:
+                            inner_scopes[v] = sid
+                elif cond.type == "let_chain":
+                    cur_scopes = dict(bound_scopes)
+                    for ch in cond.children:
+                        if ch.type == "let_condition":
+                            val_node = ch.child_by_field_name("value")
+                            pat_node = ch.child_by_field_name("pattern")
+                            if val_node is not None:
+                                _collect_calls(val_node, stmt_idx, calls_out, cur_scopes)
+                            bound_vars = _collect_pattern_idents(pat_node)
+                            if bound_vars:
+                                sid = _next_scope_id()
+                                for v in bound_vars:
+                                    cur_scopes[v] = sid
+                        else:
+                            _collect_calls(ch, stmt_idx, calls_out, cur_scopes)
+                    inner_scopes = cur_scopes
+                else:
+                    _collect_calls(cond, stmt_idx, calls_out, bound_scopes)
+            if conseq is not None:
+                _collect_calls(conseq, stmt_idx, calls_out, inner_scopes)
+            if alt is not None:
+                # `else` / `else if` does NOT inherit the `if let` bindings
+                _collect_calls(alt, stmt_idx, calls_out, bound_scopes)
+            return
+
+        if ntype == "match_arm":
+            pat_node = node.child_by_field_name("pattern")
+            val_node = node.child_by_field_name("value")
+            arm_scopes = dict(bound_scopes)
+            bound_vars = _collect_pattern_idents(pat_node)
+            if bound_vars:
+                sid = _next_scope_id()
+                for v in bound_vars:
+                    arm_scopes[v] = sid
+            # Visit guard expression inside match_pattern if present (under arm_scopes)
+            if pat_node is not None:
+                guard = pat_node.child_by_field_name("condition")
+                if guard is not None:
+                    _collect_calls(guard, stmt_idx, calls_out, arm_scopes)
+            if val_node is not None:
+                _collect_calls(val_node, stmt_idx, calls_out, arm_scopes)
+            return
+
         if ntype in ("call_expression", "method_call_expression"):
             # Include trailing `.await` if immediately wrapped by an `await_expression`
             target_node = node
@@ -209,9 +324,16 @@ def _extract_ts_functions_with_calls(
                 target_node = node.parent
             raw_expr = " ".join(_text(target_node).strip().split())
             if raw_expr and len(raw_expr) <= 160:
-                calls_out.append((stmt_idx, target_node.start_point[0] + 1, raw_expr))
+                calls_out.append(
+                    (
+                        stmt_idx,
+                        target_node.start_point[0] + 1,
+                        raw_expr,
+                        _scope_sig_for_expr(raw_expr, bound_scopes),
+                    )
+                )
         for ch in node.children:
-            _collect_calls(ch, stmt_idx, calls_out)
+            _collect_calls(ch, stmt_idx, calls_out, bound_scopes)
 
     def walk(node: Any, in_test: bool = False) -> None:
         cur_test = in_test
@@ -225,7 +347,7 @@ def _extract_ts_functions_with_calls(
             if name_node is not None and body_node is not None:
                 fn_name = _text(name_node)
                 stmts: list[tuple[int, str]] = []
-                calls: list[tuple[int, int, str]] = []
+                calls: list[tuple[int, int, str, tuple[tuple[str, int], ...]]] = []
                 for ch in body_node.children:
                     if not ch.is_named or ch.type in ("line_comment", "block_comment") or ch.type in NON_EXEC_ITEM_TYPES:
                         continue
@@ -233,7 +355,7 @@ def _extract_ts_functions_with_calls(
                     if raw:
                         stmt_idx = len(stmts)
                         stmts.append((ch.start_point[0] + 1, raw))
-                        _collect_calls(ch, stmt_idx, calls)
+                        _collect_calls(ch, stmt_idx, calls, {})
                 out.append((fn_name, stmts, calls))
         for ch in node.children:
             walk(ch, in_test=cur_test)
@@ -260,13 +382,13 @@ def audit_rust_source(
             if blk.is_test and not include_tests:
                 continue
             stmts = [(s.line, s.text) for s in blk.statements]
-            calls: list[tuple[int, int, str]] = []
+            calls: list[tuple[int, int, str, tuple[tuple[str, int], ...]]] = []
             for idx, (ln, stmt) in enumerate(stmts):
                 stmt_masked = mask_rust_comments_and_strings(stmt)
                 for m in _CANDIDATE_CALL_RE.finditer(stmt_masked):
                     raw_expr = " ".join(stmt[m.start() : m.end()].split())
                     call_ln = ln + stmt.count("\n", 0, m.start())
-                    calls.append((idx, call_ln, raw_expr))
+                    calls.append((idx, call_ln, raw_expr, ()))
             fn_entries.append((blk.name, stmts, calls))
 
     for fn_name, stmts, calls in fn_entries:
@@ -277,15 +399,15 @@ def audit_rust_source(
         masked_stmts = [mask_rust_comments_and_strings(s) for _, s in stmts]
         stmt_writes = [reads_and_writes(s)[1] for _, s in stmts]
 
-        expr_occurrences: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        for stmt_idx, call_ln, expr in calls:
+        expr_occurrences: dict[tuple[str, tuple[tuple[str, int], ...]], list[tuple[int, int]]] = defaultdict(list)
+        for stmt_idx, call_ln, expr, scope_sig in calls:
             if _is_trivial_call(expr):
                 continue
             if not include_all_calls and not _is_target_sink(expr):
                 continue
-            expr_occurrences[expr].append((stmt_idx, call_ln))
+            expr_occurrences[(expr, scope_sig)].append((stmt_idx, call_ln))
 
-        for expr, occs in sorted(expr_occurrences.items()):
+        for (expr, _scope_sig), occs in sorted(expr_occurrences.items()):
             if len(occs) < 2:
                 continue
             first_idx = occs[0][0]

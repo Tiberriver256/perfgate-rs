@@ -6,7 +6,7 @@ ZERO Z3 / ZERO formal-proof theater:
   potential reordering hazards as `HAZARD_OR_UNKNOWN`:
     - `?` error short-circuiting (changes error precedence / short-circuit behavior)
     - `unsafe` blocks/expressions
-    - Macro invocations (`foo!(...)`, `bar![...]`, `baz!{...}`)
+    - Macro invocations (`foo!(...)`, `bar![...]`, `baz!{...}`, excluding pure `vec![...]`)
     - Bare `.await` suspension points (side-effect & cancellation ordering)
     - `/` or `%` (division/modulo panic-on-zero or overflow ordering hazard)
     - Interior mutability (`Arc<Mutex<_>>`, `RwLock`, `Atomic*`, `Cell`,
@@ -21,6 +21,9 @@ ZERO Z3 / ZERO formal-proof theater:
     - Unanalyzed cross-function callees (including user-overridable trait methods
       like `.clone()`, `.into()`, `.to_string()`, `.map()`)
 
+  By default, skips `#[cfg(test)]` / `#[test]` functions (pass `include_tests=True`
+  or `--include-tests` to include them).
+
   In `--await-only` mode, requires BOTH statements to contain `.await` and emits
   a 3-tier async concurrency verdict (`join_candidate`, `try_join_candidate`,
   `needs_effect_review`, or `HAZARD_OR_UNKNOWN`) instead of unconditionally
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import re
 from typing import Any
 
 from perfgate import __version__
@@ -61,6 +65,8 @@ SCHEMA_VERSION = "1.0"
 VERDICT_JOIN_CANDIDATE = "join_candidate"
 VERDICT_TRY_JOIN_CANDIDATE = "try_join_candidate"
 VERDICT_NEEDS_EFFECT_REVIEW = "needs_effect_review"
+
+_PURE_MACRO_RE = re.compile(r"^(?:(?:std|alloc)::vec::)?vec!\s*[\(\[\{]$")
 
 
 @dataclass(frozen=True)
@@ -115,8 +121,12 @@ def assess_statement_pair(
         hazards.append(msg)
         hard_hazards.append(msg)
 
-    # 3. Macro invocations
-    macros = sorted(set(MACRO_CALL_RE.findall(combined)))
+    # 3. Macro invocations (excluding pure `vec![...]`)
+    macros = sorted(
+        m
+        for m in set(MACRO_CALL_RE.findall(combined))
+        if not _PURE_MACRO_RE.match(m.strip())
+    )
     if macros:
         msg = f"macro_invocation: unexpanded macro(s) {', '.join(m.strip() for m in macros[:4])}"
         hazards.append(msg)
@@ -237,10 +247,13 @@ def analyze_rust_source(
     file_label: str = "<memory>",
     await_only: bool = False,
     allow_pure_callees: set[str] | None = None,
+    include_tests: bool = False,
 ) -> dict[str, Any]:
     """Scan adjacent statement pairs across all functions and async blocks in a Rust file."""
     candidates: list[StatementPairAssessment] = []
     for blk in extract_function_blocks(source):
+        if blk.is_test and not include_tests:
+            continue
         stmts = blk.statements
         for i in range(len(stmts) - 1):
             sa = stmts[i]
@@ -297,6 +310,7 @@ def analyze_file(
     file_path: str | Path,
     await_only: bool = False,
     allow_pure_callees: set[str] | None = None,
+    include_tests: bool = False,
 ) -> dict[str, Any]:
     path = Path(file_path).resolve()
     if not path.is_file():
@@ -307,6 +321,7 @@ def analyze_file(
         file_label=str(path),
         await_only=await_only,
         allow_pure_callees=allow_pure_callees,
+        include_tests=include_tests,
     )
 
 

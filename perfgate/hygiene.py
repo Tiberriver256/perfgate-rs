@@ -49,6 +49,7 @@ from typing import Any
 from perfgate import __version__
 from perfgate.cfg_smt import (
     active_cfg_solver_name,
+    check_joint_satisfiable,
     check_production_reachable,
     check_windows_reachable,
 )
@@ -89,8 +90,8 @@ RULES_METADATA: dict[str, dict[str, str]] = {
         "fullDescription": (
             "Calling blocking std::fs functions, std::thread::sleep, blocking Path methods, "
             "or synchronous subprocess/blocking-crate calls directly inside an async fn or "
-            "async block stalls the async executor thread. Use tokio::fs / tokio::process or "
-            "offload via tokio::task::spawn_blocking."
+            "async block stalls the async executor thread. Offload via spawn_blocking / "
+            "smol::unblock or use an async equivalent."
         ),
         "defaultLevel": "error",
     },
@@ -188,9 +189,13 @@ _BLOCKING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("std::net::TcpStream::connect", re.compile(r"\bstd::net::TcpStream::connect\s*\(")),
     # High-precision blocking Path syscall methods (post-match guard rejects `.await`)
     ("Path::canonicalize", re.compile(r"\.canonicalize\s*\(\s*\)")),
+    ("dunce::canonicalize", re.compile(r"\bdunce::canonicalize\s*\(")),
     ("Path::exists", re.compile(r"\.exists\s*\(\s*\)")),
     ("Path::try_exists", re.compile(r"\.\s*try_exists\s*\(\s*\)")),
+    ("Path::is_file", re.compile(r"\.is_file\s*\(\s*\)")),
+    ("Path::is_dir", re.compile(r"\.is_dir\s*\(\s*\)")),
     ("Path::symlink_metadata", re.compile(r"\.symlink_metadata\s*\(\s*\)")),
+    ("AllowStdIo::new", re.compile(r"\b(?:(?:futures|futures_util)::io::)?AllowStdIo::new\s*\(")),
     # Globally unambiguous blocking crate calls
     ("tempfile::NamedTempFile", re.compile(r"\btempfile::NamedTempFile::new(?:_in)?\s*\(")),
     ("tempfile::TempDir", re.compile(r"\btempfile::TempDir::new(?:_in)?\s*\(")),
@@ -224,7 +229,15 @@ _ANY_FN_RE = re.compile(
 )
 _ASYNC_BLOCK_RE = re.compile(r"\basync\s+(?:move\s+)?\{")
 _OFF_EXECUTOR_DIRECT_RE = re.compile(
-    r"\b(?:spawn_blocking|block_in_place|(?:std::)?thread::(?:spawn|scope))(?:::<[^>]*>)?\s*\("
+    r"(?:\b(?:spawn_blocking|block_in_place|(?:std::)?thread::(?:spawn|scope)|"
+    r"(?:smol::|blocking::)?unblock|async_std::task::spawn_blocking|"
+    r"rayon::(?:spawn|join))|\.pool\.run)(?:::<[^>]*>)?\s*\("
+)
+_GPUI_BG_EXEC_RE = re.compile(
+    r"(?:\bbackground_spawn\s*\(|\bbackground_executor\s*\(\s*\)\s*\.\s*spawn\s*\()"
+)
+_TEST_SUPPORT_CFG_RE = re.compile(
+    r'(?<!not\()\bfeature\s*=\s*"(?:test-support|test_support|test_util|test-util|test-utils|test_utils)"'
 )
 _THREAD_BUILDER_RE = re.compile(r"\b(?:std::)?thread::Builder::new\s*\(")
 _METHOD_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
@@ -235,7 +248,9 @@ _ATTR_OR_BRACE_RE = re.compile(r"[{}#]")
 _ATTR_TEST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", flags=re.DOTALL)
 _ATTR_CFG_RE = re.compile(r"^cfg\s*\((.*)\)\s*$", flags=re.DOTALL)
 
-_TEST_PATH_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples"})
+_TEST_PATH_DIRS: frozenset[str] = frozenset(
+    {"tests", "benches", "examples", "testing", "fixtures", "evals", "rustc_fixtures", "testutils"}
+)
 _TEST_SUPPORT_NAMES: frozenset[str] = frozenset(
     {"tests.rs", "test_support.rs", "test_fixtures.rs", "test_backend.rs"}
 )
@@ -271,21 +286,33 @@ _PG006_METHOD_PROBE_RE = re.compile(
     r"(?P<recv>[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_path|as_ref|to_path_buf|clone)\(\s*\))*)\s*\.\s*(?P<method>exists|is_file|is_dir)\s*\(\s*\)"
 )
 _PG006_FN_PROBE_OPEN_RE = re.compile(
-    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>try_exists|exists)\s*\("
+    r"\b(?:(?:(?:std|tokio)::)?fs::|fs_err::(?:tokio::)?)(?P<method>try_exists|exists)\s*\("
 )
 _PG006_FS_METADATA_OPEN_RE = re.compile(
-    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>metadata|symlink_metadata)\s*\("
+    r"\b(?:(?:(?:std|tokio)::)?fs::|fs_err::(?:tokio::)?)(?P<method>metadata|symlink_metadata)\s*\("
 )
 _PG006_GET_METADATA_OPEN_RE = re.compile(r"(?:\.\s*|\b)get_metadata\s*\(")
 _PG006_OPEN_CALL_RE = re.compile(
-    r"\b(?:(?:std|tokio|fs_err)::)?(?:fs::(?P<fs_fn>read_to_string|read_dir|read|metadata|symlink_metadata)|File::(?P<file_fn>open))\s*\("
+    r"\b(?:(?:(?:(?:std|tokio)::)?fs::|fs_err::(?:tokio::)?)(?P<fs_fn>read_to_string|read_dir|read|metadata|symlink_metadata)"
+    r"|(?:(?:(?:std|tokio)::)?fs::|fs_err::(?:tokio::)?)?File::(?P<file_fn>open))\s*\("
 )
 _PG006_METADATA_RECEIVERS: frozenset[str] = frozenset(
     {"meta", "metadata", "md", "file_type", "ft", "entry", "stat"}
 )
-_PG006_MUTATION_RE = re.compile(
-    r"\b(?:write|write_all|create|create_dir|create_dir_all|create_new|rename|remove_file|remove_dir|remove_dir_all|copy|symlink|persist)\s*\("
+_PG006_FS_RECEIVERS: frozenset[str] = frozenset(
+    {"fs", "file_system", "filesystem", "executor", "vfs", "os_fs", "local_fs", "real_fs", "disk", "io", "fs_ops"}
 )
+_PG006_PATH_ARG_WORDS: frozenset[str] = frozenset(
+    {"path", "file", "dir", "uri", "root", "target", "entry", "src", "dst", "dest", "filepath", "file_path", "dir_path", "abs_path", "full_path"}
+)
+_PG006_MUTATION_RE = re.compile(
+    r"\b(?:write|write_all|create|create_dir|create_dir_all|create_new|rename|remove_file|remove_dir|remove_dir_all|"
+    r"copy|symlink|hard_link|persist|set_permissions|sync_all|sync_data|set_len|truncate|Command::new)\s*\("
+    r"|\.\s*(?:output|status|spawn)\s*\("
+)
+_PG006_IS_SYMLINK_RE = re.compile(r"\.\s*is_symlink\s*\(\s*\)")
+_PG006_MODIFIED_RE = re.compile(r"\.\s*modified\s*\(\s*\)")
+_PG006_ASSERT_PREFIX_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(")
 _PG006_EARLY_EXIT_RE = re.compile(r"\b(?:return|continue|break|bail!)\b")
 _PG006_METADATA_CHAIN_RE = re.compile(
     r"(?:\.(?:symlink_)?metadata\s*\(|\.(?:file_type)\s*\(|\.is_ok_and\s*\(\s*\|)"
@@ -341,7 +368,12 @@ def _is_test_or_example_path(rel_path: str) -> bool:
         return False
     parent_parts = parts[:-1]
     name = parts[-1]
-    if any(part in _TEST_PATH_DIRS for part in parent_parts):
+    if any(
+        part in _TEST_PATH_DIRS
+        or part == "uv-test"
+        or part.endswith(("-test-support", "-test-macro", "-test"))
+        for part in parent_parts
+    ):
         return True
     if "bin" in parent_parts and name.startswith("test_"):
         return True
@@ -918,6 +950,99 @@ def _is_dev_null_file_open(source: str, match_text: str, open_paren_offset: int)
     return bool(_DEV_NULL_OPEN_RE.match(source, open_paren_offset + 1))
 
 
+def _collect_gpui_background_spans(masked: str) -> list[tuple[int, int]]:
+    """Collect call spans for GPUI `background_spawn(async ...)` / `background_executor().spawn(async ...)`."""
+    if "background_" not in masked:
+        return []
+    spans: list[tuple[int, int]] = []
+    for m in _GPUI_BG_EXEC_RE.finditer(masked):
+        open_p = m.end() - 1
+        close_p = find_matching_paren(masked, open_p)
+        if close_p > open_p and "async" in masked[open_p + 1 : close_p]:
+            spans.append((m.start(), close_p + 1))
+    return spans
+
+
+def _is_nonblocking_command_spawn(
+    masked: str,
+    abs_off: int,
+    abs_end: int,
+    body_end: int,
+) -> bool:
+    """Return True if `Command::new(...)` only invokes non-blocking `.spawn()` (not `.output()`/`.status()`)."""
+    open_p = abs_end - 1
+    close_p = find_matching_paren(masked, open_p)
+    if close_p <= open_p:
+        return False
+
+    # Case 1: direct method chain up to next depth-0 semicolon
+    pos = close_p + 1
+    n = min(len(masked), body_end + 1)
+    p_depth = 0
+    b_depth = 0
+    while pos < n:
+        ch = masked[pos]
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            if b_depth == 0:
+                break
+            b_depth -= 1
+        elif ch == ";" and p_depth == 0 and b_depth == 0:
+            break
+        pos += 1
+    chain = masked[close_p + 1 : pos]
+    if re.search(r"\.\s*spawn\s*\(", chain) and not re.search(
+        r"\.\s*(?:output|status)\s*\(", chain
+    ):
+        return True
+
+    # Case 2: bound variable (`let mut cmd = Command::new(...); ... cmd.spawn()`)
+    prefix = masked[max(0, abs_off - 48) : abs_off]
+    let_m = re.search(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*$", prefix)
+    if let_m:
+        var = let_m.group(1)
+        rest = masked[close_p + 1 : body_end + 1]
+        has_spawn = bool(re.search(rf"\b{re.escape(var)}\b[^;]*\.\s*spawn\s*\(", rest))
+        has_blocking_wait = bool(
+            re.search(rf"\b{re.escape(var)}\b[^;]*\.\s*(?:output|status)\s*\(", rest)
+        )
+        if has_spawn and not has_blocking_wait:
+            return True
+    return False
+
+
+def _is_metadata_or_filetype_receiver(
+    masked: str,
+    lines: list[str],
+    abs_off: int,
+    line_no: int,
+) -> bool:
+    """Return True if `.is_file()` / `.is_dir()` at `abs_off` is called on Metadata/FileType rather than Path."""
+    prefix = masked[max(0, abs_off - 96) : abs_off].rstrip()
+    m = re.search(
+        r"([A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_path|as_ref|to_path_buf|clone)\(\s*\))*)$",
+        prefix,
+    )
+    if m:
+        norm = _normalize_pg006_path(m.group(1))
+        if norm:
+            last_seg = norm.rsplit(".", 1)[-1].lower()
+            if (
+                last_seg in _PG006_METADATA_RECEIVERS
+                or "metadata" in last_seg
+                or "file_type" in last_seg
+            ):
+                return True
+    if 1 <= line_no <= len(lines) and _PG006_METADATA_CHAIN_RE.search(lines[line_no - 1]):
+        return True
+    return False
+
+
 def _normalize_pg006_path(expr: str) -> str | None:
     """Normalize a Rust path expression for PG006 equality matching."""
     s = expr.strip()
@@ -999,6 +1124,102 @@ def _pg006_remediation_hint(probe_label: str, between: str = "") -> str:
     return "open/read directly and handle ErrorKind::NotFound"
 
 
+def _in_assert_macro(masked: str, pos: int) -> bool:
+    """Return True if `pos` sits inside an `assert!(...)` or `debug_assert!(...)` macro call."""
+    prefix = masked[max(0, pos - 64) : pos]
+    for m in _PG006_ASSERT_PREFIX_RE.finditer(prefix):
+        tail = prefix[m.end() :]
+        if tail.count("(") >= tail.count(")"):
+            return True
+    return False
+
+
+def _extract_get_metadata_receiver(masked: str, abs_start: int) -> str:
+    """Extract normalized receiver expression before `.get_metadata(` (empty if free call)."""
+    prefix = masked[max(0, abs_start - 96) : abs_start].rstrip()
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_.]*)$", prefix)
+    return m.group(1) if m else ""
+
+
+def _is_fs_get_metadata(recv: str, norm_arg: str) -> bool:
+    """Return True if `<recv>.get_metadata(<norm_arg>)` looks like a filesystem stat rather than a domain lookup."""
+    if recv:
+        r_last = recv.rsplit(".", 1)[-1].lower()
+        if (
+            r_last in _PG006_FS_RECEIVERS
+            or r_last.endswith(("_fs", "filesystem", "file_system", "executor"))
+        ):
+            return True
+    a_last = norm_arg.rsplit(".", 1)[-1].lower()
+    if (
+        a_last in _PG006_PATH_ARG_WORDS
+        or a_last.endswith(("_path", "_file", "_dir", "_uri", "_root"))
+        or a_last.startswith(("path_", "file_", "dir_"))
+    ):
+        return True
+    return False
+
+
+def _has_var_rebind(between: str, norm_path: str) -> bool:
+    """Return True if the root variable of `norm_path` is shadowed (`let x =`) or reassigned (`x =`) in `between`."""
+    root_var = norm_path.split(".", 1)[0]
+    if not root_var or root_var == "self":
+        return False
+    if re.search(rf"\blet\s+(?:mut\s+)?{re.escape(root_var)}\b", between):
+        return True
+    if re.search(rf"(?<!\.)\b{re.escape(root_var)}\s*=(?!=)", between):
+        return True
+    return False
+
+
+def _if_branch_else_span(
+    masked: str,
+    probe_start: int,
+    probe_end: int,
+    scope_end: int,
+) -> tuple[int, int] | None:
+    """Return `(else_start, else_end)` if a non-negated probe guards an `if { ... } else ... { ... }`."""
+    prefix = masked[max(0, probe_start - 48) : probe_start]
+    if not re.search(r"\bif\s+(?:[^;{}!]*)$", prefix):
+        return None
+    if re.search(r"!\s*$", prefix):
+        return None
+    n = min(len(masked), scope_end + 1)
+    pos = probe_end
+    while pos < n and masked[pos] not in "{;":
+        pos += 1
+    if pos >= n or masked[pos] != "{":
+        return None
+    if_close = find_matching_brace(masked, pos)
+    cur = if_close + 1
+    while cur < n and masked[cur] in " \t\r\n":
+        cur += 1
+    if masked[cur : cur + 4] != "else" or (cur + 4 < n and (masked[cur + 4].isalnum() or masked[cur + 4] == "_")):
+        return None
+    else_start = cur
+    # Walk chained `else if ... { ... } else { ... }`
+    end_pos = cur
+    while cur < n:
+        if masked[cur : cur + 4] == "else" and (
+            cur + 4 >= n or not (masked[cur + 4].isalnum() or masked[cur + 4] == "_")
+        ):
+            cur += 4
+            while cur < n and masked[cur] not in "{;":
+                cur += 1
+            if cur >= n or masked[cur] != "{":
+                break
+            blk_close = find_matching_brace(masked, cur)
+            end_pos = blk_close + 1
+            cur = end_pos
+            while cur < n and masked[cur] in " \t\r\n":
+                cur += 1
+        else:
+            break
+    if end_pos > else_start:
+        return (else_start, end_pos)
+    return None
+
+
 def _scan_pg006_double_scans(
     source: str,
     masked: str,
@@ -1006,6 +1227,8 @@ def _scan_pg006_double_scans(
     lines: list[str],
     is_strictly_test_only: Any,
     allow_in_cfg_test: bool,
+    cfg_spans: list[tuple[int, int, str]],
+    force_heuristic_cfg: bool = False,
 ) -> list[Finding]:
     """PG006: detect intra-function stat-then-open double-scans and redundant metadata double-stats."""
     has_stat_token = (
@@ -1026,6 +1249,23 @@ def _scan_pg006_double_scans(
 
     out: list[Finding] = []
     seen: set[tuple[int, str]] = set()
+    joint_cfg_cache: dict[tuple[str, ...], bool] = {}
+
+    def _cfg_pair_satisfiable(off1: int, off2: int) -> bool:
+        if not cfg_spans:
+            return True
+        s1 = _enclosing_cfg_stack(off1, cfg_spans)
+        s2 = _enclosing_cfg_stack(off2, cfg_spans)
+        if not s1 and not s2:
+            return True
+        if s1 == s2:
+            return True
+        key = s1 + s2
+        if key not in joint_cfg_cache:
+            joint_cfg_cache[key] = check_joint_satisfiable(
+                key, force_heuristic=force_heuristic_cfg
+            ).satisfiable
+        return joint_cfg_cache[key]
 
     def _snippet(line_no: int) -> str:
         if 1 <= line_no <= len(lines):
@@ -1052,13 +1292,15 @@ def _scan_pg006_double_scans(
             continue
 
         # 1) Collect classic existence/type probes:
-        #    (abs_start, abs_end, line_no, norm_path, probe_label, early_exit_end)
-        probes: list[tuple[int, int, int, str, str, int | None]] = []
+        #    (abs_start, abs_end, line_no, norm_path, probe_label, early_exit_end, else_span)
+        probes: list[tuple[int, int, int, str, str, int | None, tuple[int, int] | None]] = []
         if "exists" in body or "is_file" in body or "is_dir" in body:
             for pm in _PG006_METHOD_PROBE_RE.finditer(body):
                 abs_start = brace_pos + pm.start()
                 abs_end = brace_pos + pm.end()
                 if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                if _in_assert_macro(masked, abs_start):
                     continue
                 recv = pm.group("recv")
                 method = pm.group("method")
@@ -1078,11 +1320,18 @@ def _scan_pg006_double_scans(
                 if _PG006_METADATA_CHAIN_RE.search(line_txt):
                     continue
                 early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
-                probes.append((abs_start, abs_end, line_no, norm, f".{method}()", early_exit_end))
+                else_span = (
+                    _if_branch_else_span(masked, abs_start, abs_end, body_end)
+                    if method in ("is_file", "is_dir")
+                    else None
+                )
+                probes.append((abs_start, abs_end, line_no, norm, f".{method}()", early_exit_end, else_span))
 
             for pm in _PG006_FN_PROBE_OPEN_RE.finditer(body):
                 abs_start = brace_pos + pm.start()
                 if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                if _in_assert_macro(masked, abs_start):
                     continue
                 extracted = _extract_first_call_arg(masked, brace_pos + pm.end() - 1)
                 if not extracted:
@@ -1095,16 +1344,18 @@ def _scan_pg006_double_scans(
                 early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
                 line_no, _ = offset_to_line_col(source, abs_start)
                 probes.append(
-                    (abs_start, abs_end, line_no, norm, f"fs::{pm.group('method')}()", early_exit_end)
+                    (abs_start, abs_end, line_no, norm, f"fs::{pm.group('method')}()", early_exit_end, None)
                 )
 
-        # 2) Collect fs::metadata / fs::symlink_metadata and get_metadata calls:
-        #    (abs_start, abs_end, line_no, norm_path, stem, label, is_fs_meta)
-        meta_calls: list[tuple[int, int, int, str, str, str, bool]] = []
+        # 2) Collect fs::metadata / fs::symlink_metadata and FS-like get_metadata calls:
+        #    (abs_start, abs_end, line_no, norm_path, stem, label, is_fs_meta, recv)
+        meta_calls: list[tuple[int, int, int, str, str, str, bool, str]] = []
         if "metadata" in body:
             for mm in _PG006_FS_METADATA_OPEN_RE.finditer(body):
                 abs_start = brace_pos + mm.start()
                 if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                if _in_assert_macro(masked, abs_start):
                     continue
                 extracted = _extract_first_call_arg(masked, brace_pos + mm.end() - 1)
                 if not extracted:
@@ -1116,12 +1367,14 @@ def _scan_pg006_double_scans(
                     continue
                 line_no, _ = offset_to_line_col(source, abs_start)
                 meta_calls.append(
-                    (abs_start, close_p + 1, line_no, norm, stem, f"fs::{mm.group('method')}()", True)
+                    (abs_start, close_p + 1, line_no, norm, stem, f"fs::{mm.group('method')}()", True, "")
                 )
 
             for gm in _PG006_GET_METADATA_OPEN_RE.finditer(body):
                 abs_start = brace_pos + gm.start()
                 if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                if _in_assert_macro(masked, abs_start):
                     continue
                 extracted = _extract_first_call_arg(masked, brace_pos + gm.end() - 1)
                 if not extracted:
@@ -1131,9 +1384,12 @@ def _scan_pg006_double_scans(
                 stem = _normalize_pg006_stem(arg_text)
                 if not norm or not stem:
                     continue
+                recv = _extract_get_metadata_receiver(masked, abs_start)
+                if not _is_fs_get_metadata(recv, norm):
+                    continue
                 line_no, _ = offset_to_line_col(source, abs_start)
                 meta_calls.append(
-                    (abs_start, close_p + 1, line_no, norm, stem, "get_metadata()", False)
+                    (abs_start, close_p + 1, line_no, norm, stem, "get_metadata()", False, recv)
                 )
 
         # 3) Collect candidate opens/reads: (abs_start, line_no, norm_path, open_label)
@@ -1154,7 +1410,7 @@ def _scan_pg006_double_scans(
 
         # Pattern A: exists/is_file/is_dir/try_exists -> open/read/metadata (<= 15 lines)
         if probes and opens:
-            for p_start, p_end, p_line, p_path, p_label, early_exit_end in probes:
+            for p_start, p_end, p_line, p_path, p_label, early_exit_end, else_span in probes:
                 if (p_line, p_path) in seen:
                     continue
                 for o_start, o_line, o_path, o_label in opens:
@@ -1166,8 +1422,12 @@ def _scan_pg006_double_scans(
                         continue
                     if early_exit_end is not None and o_start > early_exit_end:
                         continue
+                    if else_span is not None and else_span[0] <= o_start < else_span[1]:
+                        continue
+                    if not _cfg_pair_satisfiable(p_start, o_start):
+                        continue
                     between = masked[p_end:o_start]
-                    if _PG006_MUTATION_RE.search(between):
+                    if _PG006_MUTATION_RE.search(between) or _has_var_rebind(between, p_path):
                         break
                     seen.add((p_line, p_path))
                     _, p_col = offset_to_line_col(source, p_start)
@@ -1192,7 +1452,7 @@ def _scan_pg006_double_scans(
 
         # Pattern B: unguarded fs::metadata / fs::symlink_metadata -> read/open (<= 15 lines)
         if meta_calls and opens:
-            for m_start, m_end, m_line, m_norm, _m_stem, m_label, is_fs_meta in meta_calls:
+            for m_start, m_end, m_line, m_norm, _m_stem, m_label, is_fs_meta, _m_recv in meta_calls:
                 if not is_fs_meta:
                     continue
                 if (m_line, m_norm) in seen:
@@ -1206,11 +1466,15 @@ def _scan_pg006_double_scans(
                         continue
                     if o_line - m_line > 15:
                         continue
+                    if not _cfg_pair_satisfiable(m_start, o_start):
+                        continue
                     between = masked[m_end:o_start]
-                    if _PG006_MUTATION_RE.search(between):
+                    if _PG006_MUTATION_RE.search(between) or _has_var_rebind(between, m_norm):
                         break
-                    # Skip intentional size-cap (.len()) or symlink security (.is_symlink()) guards
+                    # Skip intentional size-cap (.len()), symlink security (.is_symlink()), or mtime cache early-return guards
                     if _PG006_SIZE_OR_SYMLINK_GUARD_RE.search(between):
+                        continue
+                    if _PG006_MODIFIED_RE.search(between) and _PG006_EARLY_EXIT_RE.search(between):
                         continue
                     seen.add((m_line, m_norm))
                     _, m_col = offset_to_line_col(source, m_start)
@@ -1236,19 +1500,36 @@ def _scan_pg006_double_scans(
         # Pattern C: redundant get_metadata / fs::metadata double-stat on same stem (<= 25 lines)
         if len(meta_calls) >= 2:
             meta_calls.sort(key=lambda item: item[0])
-            for idx, (m1_start, m1_end, m1_line, m1_norm, m1_stem, m1_label, _) in enumerate(meta_calls):
+            for idx, (m1_start, m1_end, m1_line, m1_norm, m1_stem, m1_label, m1_is_fs, m1_recv) in enumerate(meta_calls):
                 if (m1_line, m1_norm) in seen or (m1_line, m1_stem) in seen:
                     continue
-                for m2_start, _m2_end, m2_line, m2_norm, m2_stem, m2_label, _ in meta_calls[idx + 1 :]:
+                for m2_start, _m2_end, m2_line, m2_norm, m2_stem, m2_label, m2_is_fs, m2_recv in meta_calls[idx + 1 :]:
                     if m2_start <= m1_end:
                         continue
                     if m2_line - m1_line > 25:
                         break
                     if m2_stem != m1_stem:
                         continue
+                    # Require matching receiver identity for `.get_metadata()` pairs
+                    if (not m1_is_fs) and (not m2_is_fs) and m1_recv != m2_recv:
+                        continue
+                    if not _cfg_pair_satisfiable(m1_start, m2_start):
+                        continue
                     between = masked[m1_end:m2_start]
-                    if _PG006_MUTATION_RE.search(between):
+                    between_after_m1 = re.sub(r"^\s*\.await\b", "", between)
+                    if (
+                        ".await" in between_after_m1
+                        or _PG006_MUTATION_RE.search(between)
+                        or _has_var_rebind(between, m1_norm)
+                    ):
                         break
+                    # Never flag `symlink_metadata(p)` -> `metadata(p)` when `is_symlink()` appears between them
+                    if (
+                        m1_label == "fs::symlink_metadata()"
+                        and m2_label == "fs::metadata()"
+                        and _PG006_IS_SYMLINK_RE.search(between)
+                    ):
+                        continue
                     seen.add((m1_line, m1_norm))
                     seen.add((m1_line, m1_stem))
                     _, m1_col = offset_to_line_col(source, m1_start)
@@ -1290,9 +1571,14 @@ def _is_large_or_const_buffer_arg(arg_str: str) -> bool:
 def _loop_has_conditional_short_circuit(masked: str, loop_brace: int, loop_end: int) -> bool:
     """Return True if a `while let Some(...)` loop body contains a conditional `return` or `break`
     on a non-error hit (e.g. `if let Some(...) { return ... }`, `if cond { break; }`).
+
+    Suppresses streaming/accumulating loops (`yield`, `.push(`, `.extend(`) and error-only
+    early exits (`return Err(...)`).
     """
     loop_body = masked[loop_brace + 1 : loop_end]
     if "return" not in loop_body and "break" not in loop_body:
+        return False
+    if re.search(r"\byield\b|\.\s*(?:push|extend)\s*\(", loop_body):
         return False
     n = len(masked)
     for if_m in _PG007_IF_RE.finditer(loop_body):
@@ -1310,7 +1596,10 @@ def _loop_has_conditional_short_circuit(masked: str, loop_brace: int, loop_end: 
                 paren = max(0, paren - 1)
             elif ch == "{" and paren == 0:
                 if_close = find_matching_brace(masked, pos)
-                if _PG007_SHORT_CIRCUIT_RE.search(masked[pos + 1 : min(if_close, n)]):
+                if_body = masked[pos + 1 : min(if_close, n)]
+                has_break = bool(re.search(r"\bbreak\b", if_body))
+                has_non_err_return = bool(re.search(r"\breturn\b(?!\s+Err\s*\()", if_body))
+                if has_break or has_non_err_return:
                     return True
                 break
             elif ch == ";" and paren == 0:
@@ -1492,6 +1781,8 @@ def scan_rust_source(
         stack = _enclosing_cfg_stack(offset, cfg_spans)
         if not stack:
             return False
+        if any(_TEST_SUPPORT_CFG_RE.search(expr) for expr in stack):
+            return True
         if stack not in prod_cache:
             res = check_production_reachable(stack, force_heuristic=force_heuristic_cfg)
             prod_cache[stack] = res.satisfiable
@@ -1516,6 +1807,7 @@ def scan_rust_source(
 
     if async_scopes:
         off_executor_spans = _collect_off_executor_spans(masked)
+        gpui_bg_spans = _collect_gpui_background_spans(masked)
         imported_blocking = (
             _collect_imported_blocking_patterns(masked)
             if (
@@ -1536,9 +1828,13 @@ def scan_rust_source(
                 or (lbl == "std::process::Command" and "Command" in masked)
                 or (lbl == "std::net::TcpStream::connect" and "TcpStream" in masked)
                 or (lbl == "Path::canonicalize" and "canonicalize" in masked)
+                or (lbl == "dunce::canonicalize" and "dunce::" in masked)
                 or (lbl == "Path::exists" and ".exists" in masked)
                 or (lbl == "Path::try_exists" and "try_exists" in masked)
+                or (lbl == "Path::is_file" and ".is_file" in masked)
+                or (lbl == "Path::is_dir" and ".is_dir" in masked)
                 or (lbl == "Path::symlink_metadata" and "symlink_metadata" in masked)
+                or (lbl == "AllowStdIo::new" and "AllowStdIo" in masked)
                 or (lbl.startswith("tempfile::") and "tempfile::" in masked)
                 or (lbl.startswith("fs_err") and "fs_err::" in masked)
                 or (lbl == "walkdir::WalkDir" and "walkdir::" in masked)
@@ -1556,6 +1852,7 @@ def scan_rust_source(
                 continue
             nested_sync_spans = _collect_nested_sync_fn_spans(masked, brace_pos + 1, body_end)
             body = masked[brace_pos : body_end + 1]
+            is_zero_await_async_fn = scope_label.startswith("async fn ") and ".await" not in body
             for label, pat in all_blocking_patterns:
                 for bm in pat.finditer(body):
                     abs_off = brace_pos + bm.start()
@@ -1571,25 +1868,42 @@ def scan_rust_source(
                     # Post-match guard for blocking Path methods: reject async `.await` methods
                     if label.startswith("Path::") and _AWAIT_SUFFIX_RE.match(masked, abs_end):
                         continue
+                    # Precision guard for Path::is_file / Path::is_dir: exclude Metadata/FileType receivers
+                    if label in ("Path::is_file", "Path::is_dir"):
+                        cand_line, _ = offset_to_line_col(source, abs_off)
+                        if _is_metadata_or_filetype_receiver(masked, lines, abs_off, cand_line):
+                            continue
                     # Precision guard for OpenOptions::new(): skip if converted to tokio::fs::OpenOptions
                     if "OpenOptions" in label and _is_tokio_converted_open_options(masked, abs_off, body_end):
+                        continue
+                    # Allowlist non-blocking Command::new(...).spawn() without .output()/.status()
+                    if "Command" in label and _is_nonblocking_command_spawn(masked, abs_off, abs_end, body_end):
                         continue
                     # Allowlist non-blocking pseudo-device opens: File::open("/dev/null" | "NUL")
                     if "File" in label and _is_dev_null_file_open(source, bm.group(0), abs_end - 1):
                         continue
                     seen_blocking_offsets.add((abs_off, label))
                     line, col = offset_to_line_col(source, abs_off)
+                    in_gpui_bg = _in_any_span(abs_off, gpui_bg_spans)
+                    severity = "warning" if (in_gpui_bg or is_zero_await_async_fn) else "error"
+                    if is_zero_await_async_fn:
+                        msg = (
+                            f"Blocking call `{label}` inside `{scope_label}` "
+                            "(no .await in async fn; offload via spawn_blocking / smol::unblock or use an async equivalent)"
+                        )
+                    else:
+                        msg = (
+                            f"Blocking call `{label}` inside `{scope_label}` "
+                            "(offload via spawn_blocking / smol::unblock or use an async equivalent)"
+                        )
                     findings.append(
                         Finding(
                             rule_id=RULE_ASYNC_BLOCKING,
-                            severity="error",
+                            severity=severity,
                             file=rel_path,
                             line=line,
                             column=col,
-                            message=(
-                                f"Blocking call `{label}` inside `{scope_label}` "
-                                "(offload via spawn_blocking or use async equivalent)"
-                            ),
+                            message=msg,
                             snippet=_snippet(line),
                             in_cfg_test=fn_in_test,
                         )
@@ -1676,6 +1990,8 @@ def scan_rust_source(
             lines,
             _is_strictly_test_only,
             config.hygiene.allow_in_cfg_test,
+            cfg_spans,
+            force_heuristic_cfg=force_heuristic_cfg,
         )
     )
 

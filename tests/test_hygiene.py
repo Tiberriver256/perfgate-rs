@@ -113,7 +113,7 @@ fn linux_only() {
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "bad.rs").write_text(
-                "pub async fn f() { let _ = std::fs::read(\"x\"); }\n", encoding="utf-8"
+                "pub async fn f() { let _ = std::fs::read(\"x\"); tokio::task::yield_now().await; }\n", encoding="utf-8"
             )
             sarif_path = root / "nested" / "out.sarif"
             rc = cli.main(["hygiene", str(root), "--sarif", str(sarif_path), "--fail-on-error"])

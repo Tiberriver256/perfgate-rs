@@ -219,7 +219,11 @@ def _cmd_read_rust(args: argparse.Namespace) -> int:
 
 
 def _cmd_commute(args: argparse.Namespace) -> int:
-    res = commute.analyze_file(args.file, await_only=args.await_only)
+    res = commute.analyze_file(
+        args.file,
+        await_only=args.await_only,
+        include_tests=args.include_tests,
+    )
     if args.json or args.json_out:
         _emit_json(res, args.json_out)
     else:
@@ -438,6 +442,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_com.add_argument("file", help="Path to .rs file")
     p_com.add_argument("--await-only", action="store_true", help="Only report adjacent .await pairs")
+    p_com.add_argument(
+        "--include-tests",
+        action="store_true",
+        default=False,
+        help="Include #[cfg(test)] / #[test] functions in commute analysis",
+    )
     p_com.add_argument(
         "--all",
         "--verbose",

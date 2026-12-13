@@ -40,7 +40,8 @@ SOUNDNESS_CAVEATS: tuple[str, ...] = (
 TRY_OP_RE = re.compile(r"\?(?!\s*:)")
 INTERIOR_MUT_RE = re.compile(
     r"\b(?:Arc|Mutex|RwLock|Atomic[A-Za-z0-9_]*|Cell|RefCell|UnsafeCell|OnceLock|OnceCell|LazyLock)\b"
-    r"|\.(?:lock|try_lock|read|write|try_read|try_write|borrow|borrow_mut|fetch_add|fetch_sub|store|swap|compare_exchange|get_or_init|set)\s*\("
+    r"|\.(?:lock|try_lock|read|write|try_read|try_write|borrow|borrow_mut|fetch_add|fetch_sub|swap|compare_exchange|get_or_init|set)\s*\("
+    r"|\.store\s*\(\s*(?!\))"
 )
 CONTROL_FLOW_RE = re.compile(r"\b(?:for|while|loop|if|match|return|break|continue)\b")
 MUT_BORROW_RE = re.compile(r"&\s*mut\b|\bmut\s+[A-Za-z_]")
@@ -554,7 +555,8 @@ def reads_and_writes(stmt: str) -> tuple[set[str], set[str]]:
         if lhs_root not in _RW_SKIP_KEYWORDS:
             writes.add(lhs_root)
 
-    reads = {tok for tok in IDENT_RE.findall(rhs) if tok not in _RW_SKIP_KEYWORDS}
+    rhs_no_macros = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*!", " ", rhs)
+    reads = {tok for tok in IDENT_RE.findall(rhs_no_macros) if tok not in _RW_SKIP_KEYWORDS}
     return reads, writes
 
 

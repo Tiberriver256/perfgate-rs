@@ -81,7 +81,7 @@ mod unix_tests {
 
             # Commit a second change introducing blocking std::fs call
             rs.write_text(
-                'pub async fn f() {\n    let _ = std::fs::read("x");\n}\n',
+                'pub async fn f() {\n    let _ = std::fs::read("x");\n    tokio::task::yield_now().await;\n}\n',
                 encoding="utf-8",
             )
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
