@@ -3,14 +3,15 @@
 Parses nested Rust `#[cfg(...)]` predicates (`all(...)`, `any(...)`, `not(...)`,
 `target_os = "..."`, `target_family = "..."`, `target_env = "..."`,
 `target_arch = "..."`, `unix`, `windows`, `test`, `debug_assertions`,
-`feature = "..."`, and arbitrary cfg flags) and encodes them into a real
-`z3.Solver()` with sound Rust platform axioms:
+`feature = "..."`, raw strings `r#"..."#`, raw identifiers `r#unix`, and
+arbitrary cfg flags) and encodes them into a real `z3.Solver()` with sound Rust
+platform axioms:
   - Mutually exclusive `target_os` values
   - `windows <=> (target_os == "windows")`
   - `unix <=> Or(linux, macos, freebsd, netbsd, openbsd, dragonfly, android, ios, solaris, illumos)`
   - `Not(And(unix, windows))`
   - `target_family == "windows" <=> windows`, `target_family == "unix" <=> unix`
-  - Mutually exclusive `target_arch` and `target_env` values
+  - Mutually exclusive `target_family`, `target_arch`, and `target_env` values
 
 When `z3-solver` is not installed, falls back transparently to a pure-Python
 evaluator and explicitly reports `solver="heuristic"` (never silent fallback).
@@ -103,8 +104,17 @@ class CfgCheckResult:
 
 
 _TOKEN_RE = re.compile(
-    r'\s*(?:(?P<lparen>\()|(?P<rparen>\))|(?P<comma>,)|(?P<eq>=)|'
-    r'(?P<str>"(?:\\.|[^"\\])*")|(?P<ident>[A-Za-z_][A-Za-z0-9_]*))'
+    r'\s*(?:'
+    r'(?P<lparen>\()'
+    r'|(?P<rparen>\))'
+    r'|(?P<comma>,)'
+    r'|(?P<eq>=)'
+    r'|(?P<raw_str>r(?P<raw_hashes>#*)"(?P<raw_body>.*?)"(?P=raw_hashes))'
+    r'|(?P<raw_ident>r#(?P<raw_ident_body>[A-Za-z_][A-Za-z0-9_]*))'
+    r'|(?P<str>"(?:\\.|[^"\\])*")'
+    r'|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)'
+    r')',
+    flags=re.DOTALL,
 )
 
 
@@ -124,10 +134,15 @@ def _tokenize_cfg(expr: str) -> list[tuple[str, str]]:
         pos = m.end()
         kind = m.lastgroup
         assert kind is not None
-        val = m.group(kind)
-        if kind == "str":
-            val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-        tokens.append((kind, val))
+        if kind == "raw_str":
+            tokens.append(("str", m.group("raw_body")))
+        elif kind == "raw_ident":
+            tokens.append(("ident", m.group("raw_ident_body")))
+        elif kind == "str":
+            val = m.group("str")[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            tokens.append(("str", val))
+        else:
+            tokens.append((kind, m.group(kind)))
     return tokens
 
 
@@ -262,10 +277,12 @@ def _solve_with_z3(
     solver.add(v_unix == z3.Or(*unix_os_exprs))
     solver.add(z3.Not(z3.And(v_unix, v_windows)))
 
-    # target_family axioms
+    # target_family axioms + mutual exclusion across ALL target_family values
     fam_vars = {val: _var(f"target_family={val}") for val in sorted(family_vals)}
     solver.add(fam_vars["windows"] == v_windows)
     solver.add(fam_vars["unix"] == v_unix)
+    if len(fam_vars) > 1:
+        solver.add(z3.PbLe([(v, 1) for v in fam_vars.values()], 1))
 
     # Mutually exclusive target_arch and target_env (if referenced)
     if len(arch_vals) > 1:
@@ -319,11 +336,17 @@ def _solve_with_z3(
     witness["windows"] = bool(z3.is_true(model.evaluate(v_windows, model_completion=True)))
     witness["unix"] = bool(z3.is_true(model.evaluate(v_unix, model_completion=True)))
     witness["test"] = bool(z3.is_true(model.evaluate(v_test, model_completion=True)))
+    features: list[str] = []
     for name, var in sorted(bool_vars.items()):
-        if name.startswith(("feature=", "target_arch=", "target_env=")):
+        if name.startswith("feature="):
+            if z3.is_true(model.evaluate(var, model_completion=True)):
+                features.append(name.split("=", 1)[1])
+        elif name.startswith(("target_arch=", "target_env=")):
             if z3.is_true(model.evaluate(var, model_completion=True)):
                 k, v = name.split("=", 1)
                 witness[k] = v
+    if features:
+        witness["features"] = sorted(features)
     return CfgCheckResult(satisfiable=True, solver="z3", witness=witness)
 
 

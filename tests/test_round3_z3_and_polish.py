@@ -230,8 +230,9 @@ fn clean_pair(x: i32) -> i32 {
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "procmon.csv"
             p.write_text(csv_text, encoding="utf-8")
-            res = critical_path.analyze_trace_file(p, fmt="procmon")
+            res = critical_path.analyze_trace_file(p, fmt="procmon", prefer_epem=False)
             self.assertEqual(res["trace_format"], "procmon")
+            self.assertEqual(res["parser_backend"], "python_fallback")
             self.assertEqual(res["span_count"], 2)
             # Wall time across midnight: 11:59:59.900 -> 12:00:00.140 = 240 ms
             self.assertAlmostEqual(res["makespan_ms"], 240.0, delta=5.0)
@@ -246,7 +247,8 @@ fn clean_pair(x: i32) -> i32 {
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "dag.strace"
             sp.write_text(strace_text, encoding="utf-8")
-            res_dag = critical_path.analyze_trace_file(sp, fmt="strace")
+            res_dag = critical_path.analyze_trace_file(sp, fmt="strace", prefer_epem=False)
+            self.assertEqual(res_dag["parser_backend"], "python_fallback")
             self.assertGreaterEqual(res_dag["cross_thread_sync_edges"], 2)
             # Speeding up child's openat (/etc/slow.toml, 100ms) by 100% must reduce makespan by ~100ms!
             openat_cat = next(

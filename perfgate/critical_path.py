@@ -3,15 +3,19 @@
 ZERO synthetic multipliers, ZERO hardcoded toy DAGs, ZERO linear p95 summation.
 
 Ingests real observed spans from:
-  1. `epem` JSONL traces (`epem analyze --emit-jsonl` is the canonical upstream
-     trace normalizer; also accepts generic JSONL with `start_ns`/`end_ns`)
-  2. `strace -f -T -tt` or `-ttt` logs (including `<unfinished ...>` /
+  1. `epem` JSONL traces (`epem analyze --emit-jsonl` is the canonical Tier 1
+     upstream trace normalizer; auto-delegated when `epem` is on `PATH` for
+     raw `strace`/`procmon` inputs, and also accepts generic JSONL with
+     `start_ns`/`end_ns`)
+  2. `strace -f -T -tt` or `-ttt` logs (Tier 2 frozen Python fallback when
+     `epem` is absent or exits non-zero; supports `<unfinished ...>` /
      `<... syscall resumed>` reassembly keyed by `(tid, syscall)`, plus
      cross-thread happens-before edges from `clone`/`clone3`/`fork`/`vfork`
      and `wait4`/`waitpid`)
   3. Chrome Trace (`tracing-chrome`) JSON (`traceEvents` with `ph: "X"` or `"B"`/`"E"`)
   4. Windows Process Monitor (`procmon`) CSV exports (`--format procmon`,
-     including UTF-8 BOM and 12-hour AM/PM midnight normalization)
+     Tier 2 frozen Python fallback including UTF-8 BOM and 12-hour AM/PM
+     midnight normalization)
 
 Computes:
   - Observed wall-clock makespan across all threads/processes
@@ -33,6 +37,9 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import Any
 
 from perfgate import __version__
@@ -42,7 +49,7 @@ SCHEMA_VERSION = "1.0"
 MODELING_CAVEATS: tuple[str, ...] = (
     "Virtual-speedup simulation propagates cross-thread happens-before edges for observed clone/clone3/fork/vfork and wait4/waitpid syscalls; other synchronization primitives (futex, pipes, sockets) are not inferred.",
     "Nested spans on the same thread are decomposed into exclusive (self) time intervals so child spans are never double-counted or dropped.",
-    "Measured makespan reflects observed trace spans only; uninstrumented CPU work between spans is preserved as fixed gaps. Use `epem analyze --emit-jsonl` as the canonical upstream trace normalizer when available.",
+    "Measured makespan reflects observed trace spans only; uninstrumented CPU work between spans is preserved as fixed gaps. `epem analyze --emit-jsonl` is the canonical Tier 1 trace parser (auto-delegated when `epem` is on PATH); the built-in Python strace/procmon parser is a Tier 2 frozen fallback.",
 )
 
 _SPAWN_SYSCALLS = frozenset({"clone", "clone3", "fork", "vfork"})
@@ -436,8 +443,45 @@ def parse_jsonl_trace(lines: list[str]) -> tuple[list[TraceSpan], int]:
     return spans, skipped
 
 
-def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[TraceSpan], int]:
-    """Load spans from a trace file, auto-detecting `epem_jsonl`, `chrome_trace`, `procmon`, or `strace`."""
+def _try_parse_via_epem(path: Path) -> tuple[list[TraceSpan], int] | None:
+    """Delegate raw `strace`/`procmon` parsing to canonical `epem analyze --emit-jsonl` when on PATH."""
+    epem_bin = shutil.which("epem")
+    if not epem_bin:
+        return None
+    with tempfile.TemporaryDirectory(prefix="perfgate-epem-") as td:
+        out_jsonl = Path(td) / "trace.jsonl"
+        try:
+            proc = subprocess.run(
+                [epem_bin, "analyze", str(path), "--emit-jsonl", str(out_jsonl)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0 or not out_jsonl.is_file():
+            return None
+        try:
+            jsonl_text = out_jsonl.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        spans, skipped = parse_jsonl_trace(jsonl_text.splitlines())
+        if not spans:
+            return None
+        return spans, skipped
+
+
+def parse_trace_file(
+    trace_path: str | Path,
+    fmt: str = "auto",
+    *,
+    prefer_epem: bool = True,
+) -> tuple[str, list[TraceSpan], int, str]:
+    """Load spans from a trace file, auto-delegating `strace`/`procmon` to `epem analyze --emit-jsonl`
+    when `epem` is on `PATH` (`parser_backend = "epem_canonical"`), and falling back cleanly to the
+    built-in Tier 2 Python parser (`parser_backend = "python_fallback"`) if `epem` is absent or fails.
+    """
     path = Path(trace_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Trace file not found: {trace_path}")
@@ -445,28 +489,36 @@ def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[Tra
     stripped = text.lstrip()
     norm_fmt = "epem_jsonl" if fmt == "epem" else fmt
 
-    if norm_fmt == "procmon":
-        spans, skipped = parse_procmon_lines(text.splitlines())
-        return "procmon", spans, skipped
-
     lines = stripped.splitlines()
     first_line = lines[0].strip() if lines else ""
 
+    if norm_fmt == "procmon":
+        if prefer_epem:
+            epem_res = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "procmon", epem_res[0], epem_res[1], "epem_canonical"
+        spans, skipped = parse_procmon_lines(text.splitlines())
+        return "procmon", spans, skipped, "python_fallback"
+
     if norm_fmt == "auto" and "Operation" in first_line and "Duration" in first_line and "," in first_line:
+        if prefer_epem:
+            epem_res = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "procmon", epem_res[0], epem_res[1], "epem_canonical"
         spans, skipped = parse_procmon_lines(text.splitlines())
         if spans:
-            return "procmon", spans, skipped
+            return "procmon", spans, skipped, "python_fallback"
 
     if norm_fmt == "epem_jsonl":
         spans, skipped = parse_jsonl_trace(text.splitlines())
-        return "epem_jsonl", spans, skipped
+        return "epem_jsonl", spans, skipped, "epem_canonical"
 
     if norm_fmt == "auto" and first_line.startswith("{"):
         try:
             first_obj = json.loads(first_line)
             if isinstance(first_obj, dict) and ("t_ms" in first_obj or ("start_ns" in first_obj and "end_ns" in first_obj)):
                 spans, skipped = parse_jsonl_trace(text.splitlines())
-                return "epem_jsonl", spans, skipped
+                return "epem_jsonl", spans, skipped, "epem_canonical"
         except json.JSONDecodeError:
             pass
 
@@ -475,7 +527,7 @@ def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[Tra
             data = json.loads(text)
             if isinstance(data, list) or (isinstance(data, dict) and "traceEvents" in data):
                 spans, skipped = parse_chrome_trace(data)
-                return "chrome_trace", spans, skipped
+                return "chrome_trace", spans, skipped, "python_fallback"
         except json.JSONDecodeError:
             if norm_fmt == "chrome_trace":
                 raise
@@ -483,13 +535,23 @@ def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[Tra
     if norm_fmt == "auto" and stripped.startswith("{"):
         spans, skipped = parse_jsonl_trace(text.splitlines())
         if spans:
-            return "epem_jsonl", spans, skipped
+            return "epem_jsonl", spans, skipped, "epem_canonical"
 
     if norm_fmt in ("strace", "auto"):
+        if prefer_epem:
+            epem_res = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "strace", epem_res[0], epem_res[1], "epem_canonical"
         spans, skipped = parse_strace_lines(text.splitlines())
-        return "strace", spans, skipped
+        return "strace", spans, skipped, "python_fallback"
 
     raise ValueError(f"Unsupported trace format: {fmt}")
+
+
+def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[TraceSpan], int]:
+    """Load spans from a trace file (backwards-compatible 3-tuple wrapper around `parse_trace_file`)."""
+    detected_fmt, spans, skipped, _ = parse_trace_file(trace_path, fmt=fmt)
+    return detected_fmt, spans, skipped
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -743,6 +805,7 @@ def analyze_spans(
     source: str = "<memory>",
     speedup_grid: tuple[float, ...] = (0.10, 0.25, 0.50, 0.75, 1.00),
     skipped_malformed_lines: int = 0,
+    parser_backend: str = "python_fallback",
 ) -> dict[str, Any]:
     """Analyze observed spans for makespan, concurrency, and CoZ virtual-speedup sensitivity."""
     if not spans:
@@ -751,6 +814,7 @@ def analyze_spans(
             "tool": "perfgate-critical-path",
             "version": __version__,
             "trace_format": trace_format,
+            "parser_backend": parser_backend,
             "source": source,
             "skipped_malformed_lines": skipped_malformed_lines,
             "cross_thread_sync_edges": 0,
@@ -860,6 +924,7 @@ def analyze_spans(
         "tool": "perfgate-critical-path",
         "version": __version__,
         "trace_format": trace_format,
+        "parser_backend": parser_backend,
         "source": source,
         "skipped_malformed_lines": skipped_malformed_lines,
         "cross_thread_sync_edges": sync_dag.edge_count if sync_dag else 0,
@@ -874,13 +939,21 @@ def analyze_spans(
     }
 
 
-def analyze_trace_file(trace_path: str | Path, fmt: str = "auto") -> dict[str, Any]:
-    detected_fmt, spans, skipped = load_trace(trace_path, fmt=fmt)
+def analyze_trace_file(
+    trace_path: str | Path,
+    fmt: str = "auto",
+    *,
+    prefer_epem: bool = True,
+) -> dict[str, Any]:
+    detected_fmt, spans, skipped, parser_backend = parse_trace_file(
+        trace_path, fmt=fmt, prefer_epem=prefer_epem
+    )
     return analyze_spans(
         spans,
         trace_format=detected_fmt,
         source=str(Path(trace_path).resolve()),
         skipped_malformed_lines=skipped,
+        parser_backend=parser_backend,
     )
 
 

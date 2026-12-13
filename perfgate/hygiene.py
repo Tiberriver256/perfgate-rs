@@ -8,8 +8,8 @@ Detects:
   - PG002 (RUST-DISALLOWED-STARTUP-SPAWN): Configured disallowed subprocess spawns
     (from `perfgate.toml` / `--preset`) in production startup code.
   - PG003 (RUST-WINDOWS-UNIX-TOKIO): Unix-only Tokio/std APIs whose enclosing
-    `#[cfg(...)]` guard stack is satisfiable under `windows` (proved via Z3 SMT
-    when `z3-solver` is installed, with transparent pure-Python fallback).
+    `#[cfg(...)]` / `#![cfg(...)]` guard stack is satisfiable under `windows`
+    (proved via Z3 SMT when `z3-solver` is installed, with transparent pure-Python fallback).
   - PG004 (RUST-TROJAN-SOURCE-UNICODE): Bidirectional Unicode control characters
     (Trojan Source, CVE-2021-42574) anywhere in source, including comments and tests.
   - PG005 (RUST-DIFF-SECURITY-GUARD-REMOVED): Configured protected security guard symbols
@@ -210,27 +210,47 @@ def _collect_attribute_scopes(
     source: str,
     masked: str,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int, str]]]:
-    """Scan outer attributes to collect explicit test-attribute spans and all `#[cfg(...)]` spans."""
+    """Scan outer (`#[...]`) and inner (`#![...]`) attributes to collect test and `cfg(...)` spans."""
     explicit_test_spans: list[tuple[int, int]] = []
     cfg_spans: list[tuple[int, int, str]] = []
     n = len(masked)
+    brace_stack: list[tuple[int, int]] = []
     i = 0
     while i < n:
-        if masked[i] == "#":
+        ch = masked[i]
+        if ch == "{":
+            close_brace = find_matching_brace(masked, i)
+            brace_stack.append((i, close_brace + 1))
+            i += 1
+            continue
+        if ch == "}":
+            if brace_stack:
+                brace_stack.pop()
+            i += 1
+            continue
+        if ch == "#":
             j = i + 1
             while j < n and masked[j] in " \t\r\n":
                 j += 1
+            is_inner = False
+            if j < n and masked[j] == "!":
+                is_inner = True
+                j += 1
+                while j < n and masked[j] in " \t\r\n":
+                    j += 1
             if j < n and masked[j] == "[":
                 close_b = find_matching_bracket(masked, j)
                 raw_attr = source[j + 1 : close_b].strip()
-                if re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", raw_attr, flags=re.DOTALL):
+                if is_inner:
+                    span: tuple[int, int] | None = brace_stack[-1] if brace_stack else (0, n)
+                else:
                     span = _item_span_after_attr(masked, i, close_b + 1)
+                if re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", raw_attr, flags=re.DOTALL):
                     if span:
                         explicit_test_spans.append(span)
                 else:
                     cfg_m = re.match(r"^cfg\s*\((.*)\)\s*$", raw_attr, flags=re.DOTALL)
                     if cfg_m:
-                        span = _item_span_after_attr(masked, i, close_b + 1)
                         if span:
                             cfg_spans.append((span[0], span[1], cfg_m.group(1).strip()))
                 i = close_b + 1
@@ -436,7 +456,7 @@ def scan_rust_source(
                     )
                 )
 
-    # 3. Unix-only Tokio/std APIs under enclosing #[cfg(...)] stacks satisfiable on Windows
+    # 3. Unix-only Tokio/std APIs under enclosing #[cfg(...)] / #![cfg(...)] stacks satisfiable on Windows
     seen_unix_offsets: set[tuple[int, str]] = set()
     for label, pat in _UNIX_ONLY_PATTERNS:
         for um in pat.finditer(masked):

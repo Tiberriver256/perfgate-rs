@@ -12,10 +12,13 @@ own bound:
      independent MILP formulation with `mip_rel_gap = 0.0`, `mip_abs_gap = 0.0`,
      requires `status == 0` and `mip_gap <= tol`, and returns:
        `"verification_method": "independent_milp_highs"`
-  2. Otherwise, if `len(patches) <= exact_enum_limit` (default 20), runs an
+  2. If `z3-solver` is installed, solves an independent `z3.Optimize()` SMT
+     model and returns `"verification_method": "independent_smt_z3"` (or
+     cross-checks both via `--verifier both`).
+  3. Otherwise, if `len(patches) <= exact_enum_limit` (default 20), runs an
      independent exact enumerator and returns:
        `"verification_method": "independent_exact_enum"`
-  3. Otherwise, checks primal feasibility only and explicitly returns:
+  4. Otherwise, checks primal feasibility only and explicitly returns:
        `"verification_method": "primal_feasible_only"`, `"verified_optimal": False`
 """
 
@@ -606,8 +609,6 @@ def _verify_via_exact_enum(problem: PatchProblem) -> dict[str, Any]:
     }
 
 
-
-
 def _verify_via_z3(problem: PatchProblem, tol: float = 1e-6) -> dict[str, Any]:
     """Independent exact SMT optimization verifier using `z3.Optimize()`."""
     validate_problem(problem)
@@ -617,10 +618,12 @@ def _verify_via_z3(problem: PatchProblem, tol: float = 1e-6) -> dict[str, Any]:
     patches = problem.patches
     n = len(patches)
     if n == 0:
+        ev = evaluate_selection(problem, set())
         return {
             "success": True,
-            "feasible": True,
-            "z3_objective": 0.0,
+            "feasible": ev["feasible"],
+            "status": "sat" if ev["feasible"] else "unsat",
+            "z3_objective": ev["objective"] if ev["feasible"] else None,
             "z3_selected_patches": [],
         }
 
@@ -975,28 +978,69 @@ def verify_optimality_certificate(
 def problem_from_dict(data: dict[str, Any]) -> PatchProblem:
     if not isinstance(data, dict):
         raise ValueError("Patch problem JSON must be an object")
-    patches = tuple(
-        Patch(
-            id=str(p["id"]),
-            gain=float(p["gain"]),
-            cost=int(p.get("cost", 1)),
-            risk=int(p.get("risk", 0)),
-        )
-        for p in data.get("patches", [])
-    )
-    conflicts = tuple((str(c[0]), str(c[1])) for c in data.get("conflicts", []))
-    synergies = tuple(
-        Synergy(a=str(s["a"]), b=str(s["b"]), bonus=float(s["bonus"]))
-        for s in data.get("synergies", [])
-    )
+
+    raw_patches = data.get("patches", [])
+    if not isinstance(raw_patches, list):
+        raise ValueError("`patches` must be a JSON array")
+    parsed_patches: list[Patch] = []
+    for idx, p in enumerate(raw_patches):
+        if not isinstance(p, dict):
+            raise ValueError(f"Patch entry at index {idx} must be a JSON object")
+        for req_key in ("id", "gain"):
+            if req_key not in p or p[req_key] is None:
+                raise ValueError(f"Patch entry at index {idx} missing required key `{req_key}`")
+        try:
+            parsed_patches.append(
+                Patch(
+                    id=str(p["id"]),
+                    gain=float(p["gain"]),
+                    cost=int(p.get("cost", 1)),
+                    risk=int(p.get("risk", 0)),
+                )
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid field value in patch entry at index {idx}: {exc}") from exc
+
+    raw_conflicts = data.get("conflicts", [])
+    if not isinstance(raw_conflicts, list):
+        raise ValueError("`conflicts` must be a JSON array")
+    parsed_conflicts: list[tuple[str, str]] = []
+    for idx, c in enumerate(raw_conflicts):
+        if not isinstance(c, (list, tuple)) or len(c) != 2:
+            raise ValueError(f"Conflict entry at index {idx} must be a 2-element array [a, b]")
+        parsed_conflicts.append((str(c[0]), str(c[1])))
+
+    raw_synergies = data.get("synergies", [])
+    if not isinstance(raw_synergies, list):
+        raise ValueError("`synergies` must be a JSON array")
+    parsed_synergies: list[Synergy] = []
+    for idx, s in enumerate(raw_synergies):
+        if not isinstance(s, dict):
+            raise ValueError(f"Synergy entry at index {idx} must be a JSON object")
+        for req_key in ("a", "b", "bonus"):
+            if req_key not in s or s[req_key] is None:
+                raise ValueError(f"Synergy entry at index {idx} missing required key `{req_key}`")
+        try:
+            parsed_synergies.append(
+                Synergy(a=str(s["a"]), b=str(s["b"]), bonus=float(s["bonus"]))
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid field value in synergy entry at index {idx}: {exc}") from exc
+
     max_cost = data.get("max_cost")
     max_risk = data.get("max_risk")
+    try:
+        parsed_max_cost = int(max_cost) if max_cost is not None else None
+        parsed_max_risk = int(max_risk) if max_risk is not None else None
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid budget value for `max_cost`/`max_risk`: {exc}") from exc
+
     prob = PatchProblem(
-        patches=patches,
-        conflicts=conflicts,
-        synergies=synergies,
-        max_cost=int(max_cost) if max_cost is not None else None,
-        max_risk=int(max_risk) if max_risk is not None else None,
+        patches=tuple(parsed_patches),
+        conflicts=tuple(parsed_conflicts),
+        synergies=tuple(parsed_synergies),
+        max_cost=parsed_max_cost,
+        max_risk=parsed_max_risk,
     )
     validate_problem(prob)
     return prob

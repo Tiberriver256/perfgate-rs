@@ -538,7 +538,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return int(args.func(args))
+        rc = int(args.func(args))
+        sys.stdout.flush()
+        return rc
     except BrokenPipeError:
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)
@@ -547,7 +549,15 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
         return 0
-    except (FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (
+        FileNotFoundError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        json.JSONDecodeError,
+        tomllib.TOMLDecodeError,
+    ) as exc:
         msg = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
         if getattr(args, "json", False):
             print(json.dumps({"schema_version": SCHEMA_VERSION, "error": msg}))

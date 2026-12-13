@@ -33,7 +33,7 @@ jobs:
   perfgate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6839 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
       - uses: Tiberriver256/perfgate-rs/.github/actions/perfgate@<RELEASE_COMMIT_SHA>
@@ -46,15 +46,22 @@ jobs:
 
 ## Sample Output & Empirical Proof Receipt
 
-```text
-$ perfgate hygiene ./my-rust-repo --git-diff --fail-on-error
-perfgate hygiene: 12 files scanned (cfg_solver=z3), 1 error(s), 0 warning(s)
-  [error] PG-HYG-001 src/startup.rs:42:9 — Blocking `std::fs::read_to_string(` inside `async fn load_config`
-  [error] PG-HYG-002 src/net.rs:88:13 — Unix-only Tokio API reachable on Windows under `#[cfg(not(target_os = "linux"))]` (Z3 witness: target_os="windows")
+Verbatim CLI output from `perfgate hygiene` and `perfgate critical-path`:
 
-$ perfgate critical-path trace.jsonl --format epem
-perfgate critical-path (epem_jsonl): total_wall=113.50 ms, events=4850, threads=3
-  Top CoZ sensitivity (20% speedup): fs_open_config -> -14.20 ms (-12.5% wall)
+```text
+$ perfgate hygiene bad.rs --fail-on-error
+perfgate hygiene (cfg_solver=z3): scanned 1 Rust file(s) -> 1 error(s), 0 warning(s)
+  [ERROR] RUST-ASYNC-BLOCKING bad.rs:1:28 — Blocking call `std::fs` inside `async fn f` (offload via spawn_blocking or use async equivalent)
+
+$ perfgate hygiene /path/to/epem
+perfgate hygiene (cfg_solver=z3): scanned 11 Rust file(s) -> 0 error(s), 0 warning(s)
+
+$ perfgate critical-path dag.strace --format strace
+perfgate critical-path (strace): 4 spans across 2 thread(s), measured makespan = 111.0 ms
+  syscall:openat: spans=1, excl=100.0 ms, max_makespan_reduction=100.0 ms (90.09%), coz_slope@50%=0.9009
+  syscall:read: spans=1, excl=10.0 ms, max_makespan_reduction=10.0 ms (9.009%), coz_slope@50%=0.0901
+  syscall:clone: spans=1, excl=1.0 ms, max_makespan_reduction=1.0 ms (0.901%), coz_slope@50%=0.009
+  syscall:wait4: spans=1, excl=100.0 ms, max_makespan_reduction=0.0 ms (0.0%), coz_slope@50%=0.0
 ```
 
 Real `epem analyze` captures on `codex` startup under adversarial environments (full table in [`docs/OPENAI_HANDOFF.md`](docs/OPENAI_HANDOFF.md)):
@@ -96,15 +103,16 @@ mkdir -p ~/.gemini/skills/perfgate-rs && curl -fsSL https://raw.githubuserconten
 
 Verified out of the box on the standalone Rust repository [`epem`](https://github.com/Tiberriver256/epem) (zero Codex configuration required):
 
-- `perfgate hygiene /path/to/epem --json`: scanned **7** Rust files (`cfg_solver: "z3"`) → **0** errors, **0** warnings (`schema_version: "1.0"`).
+- `perfgate hygiene /path/to/epem --json`: scanned **11** Rust files (`cfg_solver: "z3"`) → **0** errors, **0** warnings (`schema_version: "1.0"`).
 - `perfgate cone /path/to/epem --summary --json`: resolved **1** workspace crate (`epem`) cleanly via `cargo_metadata`.
 
 ## Scope, Non-Goals & Maintenance Policy
 
 - **Tier 1 (Stable Core)**: `hygiene`, `cone`, `read-rust`, `fuzz`, `critical-path`, `select-patches` (alias `patch-dp`). Every `--json` payload emits `"schema_version": "1.0"` with consistent exit codes (`0` pass, `1` gate/regression/no-match, `2` CLI/config/I/O error).
+- **Trace Parser Delegation Policy**: `epem analyze --emit-jsonl` is the canonical **Tier 1** trace parser and is auto-delegated whenever `epem` is on `PATH` for `strace` and `procmon` inputs (`"parser_backend": "epem_canonical"`). When `epem` is absent or exits non-zero, `critical-path` falls back cleanly to its built-in **Tier 2 frozen best-effort Python fallback** (`"parser_backend": "python_fallback"`).
 - **Tier 2 (`[experimental]` Rankers)**: `commute` and `cache-audit` are conservative syntactic heuristic candidate rankers (`"stability": "experimental"`, `no_local_syntactic_hazard` vs. `HAZARD_OR_UNKNOWN`). They do **not** use Z3 and never claim formal proofs of behavioral equivalence, alias freedom, or `Drop` ordering. Default text output shows only clean candidates (pass `--all` / `--verbose` for hazard rows).
 - **Where Real Z3 Is Used (Optional Extra `smt`)**: Z3 (`z3-solver>=4.12`) is strictly optional and used **only** where an SMT solver provides genuine value:
-  1. `perfgate/cfg_smt.py` (in `hygiene`): symbolic satisfiability of nested Rust `#[cfg(...)]` stacks against Rust platform axioms (`target_os`, `target_family`, `unix`, `windows`, `test`), producing concrete counterexample witnesses. Falls back cleanly to a pure-Python heuristic and always reports `"cfg_solver": "z3" | "heuristic"`.
+  1. `perfgate/cfg_smt.py` (in `hygiene`): symbolic satisfiability of nested Rust `#[cfg(...)]` / `#![cfg(...)]` stacks against Rust platform axioms (`target_os`, `target_family`, `unix`, `windows`, `test`), producing concrete counterexample witnesses. Falls back cleanly to a pure-Python heuristic and always reports `"cfg_solver": "z3" | "heuristic"`.
   2. `perfgate/patch_dp.py` (in `select-patches` / `patch-dp`): independent `z3.Optimize()` optimality verification (`--verifier z3|both|auto`) and minimal UNSAT-core diagnostics (`--explain-required`) explaining which conflicts or budgets block a required patch set.
 - **Bundled Single-Source Assets**: Package assets live under `perfgate/presets/codex.toml`, `perfgate/clippy/startup-clippy.toml`, and `perfgate/skill/SKILL.md` (resolved via `importlib.resources` so `--preset codex` works from installed wheels and `uvx`).
 - **Non-Goals**: `perfgate-rs` is not a full Rust type-checker, macro expander, or steady-state CPU profiler. Pair `hygiene` with `perfgate/clippy/startup-clippy.toml` (`cargo clippy --lib --bins -- -D clippy::disallowed_methods`) for compile-time enforcement.

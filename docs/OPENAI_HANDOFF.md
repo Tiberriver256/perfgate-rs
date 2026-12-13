@@ -20,7 +20,7 @@ jobs:
   perfgate-hygiene:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6839 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
       - uses: Tiberriver256/perfgate-rs/.github/actions/perfgate@<RELEASE_COMMIT_SHA>
@@ -56,7 +56,7 @@ cargo clippy --lib --bins -- -D clippy::disallowed_methods
 3. **Rank candidate refactors honestly (`[experimental]`)**:
    `perfgate commute` and `perfgate cache-audit` are `[experimental]` conservative syntactic heuristic candidate rankers (zero Z3) that flag `?` short-circuiting, `unsafe`, macros, `.await`, `/` & `%`, `Arc<Mutex<_>>`/`RwLock`/`Atomic*`/`OnceLock`, control flow, reassignments, move overlaps, and unanalyzed callees as `HAZARD_OR_UNKNOWN`. They never claim formal proofs.
 4. **Analyze real traces & adversarial environments**:
-   - Feed `epem` JSONL, `strace -f -T -tt/-ttt`, Chrome Trace JSON, or Windows Procmon CSV into `perfgate critical-path <trace> --json` for measured CoZ-style virtual-speedup sensitivity (with `clone`/`fork` → `wait4` cross-thread happens-before propagation).
+   - Feed `epem` JSONL, `strace -f -T -tt/-ttt`, Chrome Trace JSON, or Windows Procmon CSV into `perfgate critical-path <trace> --json` for measured CoZ-style virtual-speedup sensitivity (auto-delegating raw `strace`/`procmon` to canonical `epem analyze --emit-jsonl` when `epem` is on `PATH`, with a Tier 2 frozen Python fallback supporting `clone`/`fork` → `wait4` cross-thread happens-before propagation).
    - Stress-test SQLite WAL contention with a persistent lock-holder (`perfgate fuzz run contended_sqlite_wal --sqlite-db-path state.sqlite --cmd "./target/release/codex ..."`), valid X.509 proxy CA bundles, deep git worktrees, and symlink mazes.
 
 ## 4. External Sentinel: Nightly Adversarial Startup Regression Workflow
@@ -79,12 +79,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        # actions/checkout@v4.2.2
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6839
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up Python
-        # actions/setup-python@v5.6.0
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
@@ -113,8 +111,7 @@ jobs:
 
       - name: Upload Sentinel SARIF to GitHub Code Scanning
         if: always() && hashFiles('fuzz-sentinel.sarif') != ''
-        # github/codeql-action/upload-sarif@v3.28.18
-        uses: github/codeql-action/upload-sarif@b611370bb5703a7efb587f9d136a52ea24c5c38c
+        uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
         with:
           sarif_file: fuzz-sentinel.sarif
 ```
