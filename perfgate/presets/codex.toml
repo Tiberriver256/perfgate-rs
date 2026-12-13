@@ -1,0 +1,49 @@
+# Codex-specific preset for perfgate-rs.
+# All Codex crate roots, disallowed spawns, and protected security guards
+# are isolated here so core perfgate modules remain 100% project-agnostic.
+# Every path glob and security guard symbol below is verified against `codex-rs`.
+
+[project]
+name = "codex-rs"
+
+[hygiene]
+disallowed_startup_spawns = ["git"]
+protected_security_guards = [
+  "SandboxPolicy",
+  "AskForApproval",
+  "FileSystemSandboxPolicy",
+  "NetworkSandboxPolicy",
+  "load_exec_policy",
+  "validate_environment_network_policy",
+]
+startup_path_globs = [
+  "core/src/**/*.rs",
+  "cli/src/**/*.rs",
+  "tui/src/**/*.rs",
+  "app-server/src/**/*.rs",
+  "config/src/**/*.rs",
+  "exec/src/**/*.rs",
+  "state/src/**/*.rs",
+  "models-manager/src/**/*.rs",
+  "skills/src/**/*.rs",
+  "login/src/**/*.rs",
+  "codex-home/src/**/*.rs",
+]
+allow_in_cfg_test = true
+
+[cone.groups]
+cli = ["codex-cli", "codex-tui", "codex-exec", "cli", "tui", "exec"]
+app_server = ["codex-app-server", "codex-app-server-protocol", "app-server", "app-server-protocol"]
+
+[fuzzer.scenarios.large_tree]
+dirs = 40
+files_per_dir = 25
+
+[fuzzer.scenarios.deep_git_worktree]
+commits = 10
+
+[fuzzer.scenarios.proxy_ca_bundle]
+cert_count = 200
+
+[fuzzer.scenarios.symlink_maze]
+depth = 15

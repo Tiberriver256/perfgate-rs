@@ -1,0 +1,83 @@
+name: "perfgate-rs Rust Startup Hygiene Gate"
+description: "Run diff-scoped perfgate hygiene checks and upload SARIF 2.1.0 results to GitHub Code Scanning."
+
+inputs:
+  target:
+    description: "Repository or crate directory to scan"
+    required: false
+    default: "."
+  preset:
+    description: "Optional perfgate preset name or path (e.g. codex or perfgate/presets/codex.toml)"
+    required: false
+    default: ""
+  config:
+    description: "Optional path to repo-local perfgate.toml"
+    required: false
+    default: ""
+  git-ref:
+    description: "Git ref for diff-scoped scanning (e.g. origin/main)"
+    required: false
+    default: "origin/main"
+  sarif-file:
+    description: "Output SARIF 2.1.0 file path"
+    required: false
+    default: "perfgate.sarif"
+  fail-on-error:
+    description: "Fail the workflow if error-severity findings are detected"
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Upload SARIF output to GitHub Code Scanning"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      # actions/setup-python@v5.6.0
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: "3.11"
+
+    - name: Install perfgate-rs
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python3 -m pip install --no-deps --no-build-isolation "${ACTION_PATH}/../../.."
+
+    - name: Run perfgate hygiene (diff-scoped SARIF)
+      id: perfgate
+      shell: bash
+      env:
+        PG_TARGET: ${{ inputs.target }}
+        PG_PRESET: ${{ inputs.preset }}
+        PG_CONFIG: ${{ inputs.config }}
+        PG_GIT_REF: ${{ inputs.git-ref }}
+        PG_SARIF_FILE: ${{ inputs.sarif-file }}
+        PG_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+        ARGS=(hygiene "${PG_TARGET}" --git-diff --sarif "${PG_SARIF_FILE}")
+        if [ -n "${PG_GIT_REF}" ]; then
+          ARGS+=(--git-ref "${PG_GIT_REF}")
+        fi
+        if [ -n "${PG_PRESET}" ]; then
+          ARGS+=(--preset "${PG_PRESET}")
+        fi
+        if [ -n "${PG_CONFIG}" ]; then
+          ARGS+=(--config "${PG_CONFIG}")
+        fi
+        if [ "${PG_FAIL_ON_ERROR}" = "true" ]; then
+          ARGS+=(--fail-on-error)
+        fi
+        perfgate "${ARGS[@]}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      # github/codeql-action/upload-sarif@v3.28.18
+      uses: github/codeql-action/upload-sarif@b611370bb5703a7efb587f9d136a52ea24c5c38c
+      with:
+        sarif_file: ${{ inputs.sarif-file }}

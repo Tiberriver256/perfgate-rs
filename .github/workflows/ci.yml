@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout
+        # actions/checkout@v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6839
+
+      - name: Set up Python ${{ matrix.python-version }}
+        # actions/setup-python@v5.6.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run stdlib-only unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify zero-dep wheel build and out-of-tree install
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pg-venv
+          /tmp/pg-venv/bin/pip install --no-deps --no-build-isolation .
+          cd /tmp
+          /tmp/pg-venv/bin/perfgate --version
+          /tmp/pg-venv/bin/perfgate fuzz list-scenarios --json
+          /tmp/pg-venv/bin/perfgate hygiene --preset codex "${GITHUB_WORKSPACE}" --json > /dev/null
+          # Verify BrokenPipeError emits 0 stderr bytes
+          ERR_BYTES=$(/tmp/pg-venv/bin/perfgate fuzz list-scenarios --json 2>&1 >/dev/null | wc -c || true)
+          test "${ERR_BYTES}" -eq 0
+
+      - name: Run full optional-extras test suite (AST + HiGHS + Z3)
+        if: matrix.python-version == '3.11'
+        run: |
+          set -euo pipefail
+          python3 -m pip install -e ".[all]"
+          python3 -m unittest discover -s tests -v

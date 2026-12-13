@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perfgate-rs"
+version = "0.1.0"
+description = "Self-contained, trace-driven startup performance gate, Cargo workspace cone mapper, and conservative Rust static-analysis toolkit."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Tiberriver256" }
+]
+keywords = ["rust", "performance", "startup", "sarif", "treewidth", "critical-path", "cargo", "z3"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Tiberriver256/perfgate-rs"
+Repository = "https://github.com/Tiberriver256/perfgate-rs"
+Issues = "https://github.com/Tiberriver256/perfgate-rs/issues"
+
+[project.optional-dependencies]
+ast = ["tree-sitter>=0.22", "tree-sitter-rust>=0.23"]
+milp = ["scipy>=1.11"]
+smt = ["z3-solver>=4.12"]
+all = ["tree-sitter>=0.22", "tree-sitter-rust>=0.23", "scipy>=1.11", "z3-solver>=4.12"]
+
+[project.scripts]
+perfgate = "perfgate.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["perfgate*"]
+
+[tool.setuptools.package-data]
+perfgate = ["presets/*.toml", "clippy/*.toml", "skill/*.md"]
