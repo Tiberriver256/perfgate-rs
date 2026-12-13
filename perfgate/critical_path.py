@@ -443,11 +443,15 @@ def parse_jsonl_trace(lines: list[str]) -> tuple[list[TraceSpan], int]:
     return spans, skipped
 
 
-def _try_parse_via_epem(path: Path) -> tuple[list[TraceSpan], int] | None:
-    """Delegate raw `strace`/`procmon` parsing to canonical `epem analyze --emit-jsonl` when requested."""
+def _try_parse_via_epem(path: Path) -> tuple[tuple[list[TraceSpan], int] | None, str | None]:
+    """Delegate raw `strace`/`procmon` parsing to canonical `epem analyze --emit-jsonl` when requested.
+
+    Returns `(result, fallback_reason)` where `result` is `(spans, skipped)` on success, or
+    `(None, reason)` when falling back to the built-in Python parser.
+    """
     epem_bin = shutil.which("epem")
     if not epem_bin:
-        return None
+        return None, "epem binary not found on PATH; fell back to python_fallback"
     with tempfile.TemporaryDirectory(prefix="perfgate-epem-") as td:
         out_jsonl = Path(td) / "trace.jsonl"
         try:
@@ -458,18 +462,93 @@ def _try_parse_via_epem(path: Path) -> tuple[list[TraceSpan], int] | None:
                 check=False,
                 timeout=60,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"epem analyze execution failed ({exc}); fell back to python_fallback"
         if proc.returncode != 0 or not out_jsonl.is_file():
-            return None
+            return None, f"epem analyze exited with code {proc.returncode}; fell back to python_fallback"
         try:
             jsonl_text = out_jsonl.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return None
+            return None, "epem analyze output unreadable; fell back to python_fallback"
         spans, skipped = parse_jsonl_trace(jsonl_text.splitlines())
         if not spans:
-            return None
-        return spans, skipped
+            return None, "epem analyze produced no spans; fell back to python_fallback"
+        return (spans, skipped), None
+
+
+def _parse_trace_file_with_meta(
+    trace_path: str | Path,
+    fmt: str = "auto",
+    *,
+    prefer_epem: bool = False,
+) -> tuple[str, list[TraceSpan], int, str, str | None]:
+    path = Path(trace_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Trace file not found: {trace_path}")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    stripped = text.lstrip()
+    norm_fmt = "epem_jsonl" if fmt == "epem" else fmt
+
+    lines = stripped.splitlines()
+    first_line = lines[0].strip() if lines else ""
+
+    if norm_fmt == "procmon":
+        fallback_reason: str | None = None
+        if prefer_epem:
+            epem_res, fallback_reason = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "procmon", epem_res[0], epem_res[1], "epem_canonical", None
+        spans, skipped = parse_procmon_lines(text.splitlines())
+        return "procmon", spans, skipped, "python_fallback", fallback_reason
+
+    if norm_fmt == "auto" and "Operation" in first_line and "Duration" in first_line and "," in first_line:
+        fallback_reason = None
+        if prefer_epem:
+            epem_res, fallback_reason = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "procmon", epem_res[0], epem_res[1], "epem_canonical", None
+        spans, skipped = parse_procmon_lines(text.splitlines())
+        if spans:
+            return "procmon", spans, skipped, "python_fallback", fallback_reason
+
+    if norm_fmt == "epem_jsonl":
+        spans, skipped = parse_jsonl_trace(text.splitlines())
+        return "epem_jsonl", spans, skipped, "epem_canonical", None
+
+    if norm_fmt == "auto" and first_line.startswith("{"):
+        try:
+            first_obj = json.loads(first_line)
+            if isinstance(first_obj, dict) and ("t_ms" in first_obj or ("start_ns" in first_obj and "end_ns" in first_obj)):
+                spans, skipped = parse_jsonl_trace(text.splitlines())
+                return "epem_jsonl", spans, skipped, "epem_canonical", None
+        except json.JSONDecodeError:
+            pass
+
+    if norm_fmt == "chrome_trace" or (norm_fmt == "auto" and stripped.startswith(("[", "{"))):
+        try:
+            data = json.loads(text)
+            if isinstance(data, list) or (isinstance(data, dict) and "traceEvents" in data):
+                spans, skipped = parse_chrome_trace(data)
+                return "chrome_trace", spans, skipped, "python_fallback", None
+        except json.JSONDecodeError:
+            if norm_fmt == "chrome_trace":
+                raise
+
+    if norm_fmt == "auto" and stripped.startswith("{"):
+        spans, skipped = parse_jsonl_trace(text.splitlines())
+        if spans:
+            return "epem_jsonl", spans, skipped, "epem_canonical", None
+
+    if norm_fmt in ("strace", "auto"):
+        fallback_reason = None
+        if prefer_epem:
+            epem_res, fallback_reason = _try_parse_via_epem(path)
+            if epem_res is not None:
+                return "strace", epem_res[0], epem_res[1], "epem_canonical", None
+        spans, skipped = parse_strace_lines(text.splitlines())
+        return "strace", spans, skipped, "python_fallback", fallback_reason
+
+    raise ValueError(f"Unsupported trace format: {fmt}")
 
 
 def parse_trace_file(
@@ -490,70 +569,10 @@ def parse_trace_file(
       `epem` is on `PATH`, falling back cleanly to `"python_fallback"` if `epem`
       is absent or exits non-zero.
     """
-    path = Path(trace_path).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"Trace file not found: {trace_path}")
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
-    stripped = text.lstrip()
-    norm_fmt = "epem_jsonl" if fmt == "epem" else fmt
-
-    lines = stripped.splitlines()
-    first_line = lines[0].strip() if lines else ""
-
-    if norm_fmt == "procmon":
-        if prefer_epem:
-            epem_res = _try_parse_via_epem(path)
-            if epem_res is not None:
-                return "procmon", epem_res[0], epem_res[1], "epem_canonical"
-        spans, skipped = parse_procmon_lines(text.splitlines())
-        return "procmon", spans, skipped, "python_fallback"
-
-    if norm_fmt == "auto" and "Operation" in first_line and "Duration" in first_line and "," in first_line:
-        if prefer_epem:
-            epem_res = _try_parse_via_epem(path)
-            if epem_res is not None:
-                return "procmon", epem_res[0], epem_res[1], "epem_canonical"
-        spans, skipped = parse_procmon_lines(text.splitlines())
-        if spans:
-            return "procmon", spans, skipped, "python_fallback"
-
-    if norm_fmt == "epem_jsonl":
-        spans, skipped = parse_jsonl_trace(text.splitlines())
-        return "epem_jsonl", spans, skipped, "epem_canonical"
-
-    if norm_fmt == "auto" and first_line.startswith("{"):
-        try:
-            first_obj = json.loads(first_line)
-            if isinstance(first_obj, dict) and ("t_ms" in first_obj or ("start_ns" in first_obj and "end_ns" in first_obj)):
-                spans, skipped = parse_jsonl_trace(text.splitlines())
-                return "epem_jsonl", spans, skipped, "epem_canonical"
-        except json.JSONDecodeError:
-            pass
-
-    if norm_fmt == "chrome_trace" or (norm_fmt == "auto" and stripped.startswith(("[", "{"))):
-        try:
-            data = json.loads(text)
-            if isinstance(data, list) or (isinstance(data, dict) and "traceEvents" in data):
-                spans, skipped = parse_chrome_trace(data)
-                return "chrome_trace", spans, skipped, "python_fallback"
-        except json.JSONDecodeError:
-            if norm_fmt == "chrome_trace":
-                raise
-
-    if norm_fmt == "auto" and stripped.startswith("{"):
-        spans, skipped = parse_jsonl_trace(text.splitlines())
-        if spans:
-            return "epem_jsonl", spans, skipped, "epem_canonical"
-
-    if norm_fmt in ("strace", "auto"):
-        if prefer_epem:
-            epem_res = _try_parse_via_epem(path)
-            if epem_res is not None:
-                return "strace", epem_res[0], epem_res[1], "epem_canonical"
-        spans, skipped = parse_strace_lines(text.splitlines())
-        return "strace", spans, skipped, "python_fallback"
-
-    raise ValueError(f"Unsupported trace format: {fmt}")
+    detected_fmt, spans, skipped, parser_backend, _ = _parse_trace_file_with_meta(
+        trace_path, fmt=fmt, prefer_epem=prefer_epem
+    )
+    return detected_fmt, spans, skipped, parser_backend
 
 
 def load_trace(trace_path: str | Path, fmt: str = "auto") -> tuple[str, list[TraceSpan], int]:
@@ -814,10 +833,11 @@ def analyze_spans(
     speedup_grid: tuple[float, ...] = (0.10, 0.25, 0.50, 0.75, 1.00),
     skipped_malformed_lines: int = 0,
     parser_backend: str = "python_fallback",
+    epem_fallback_reason: str | None = None,
 ) -> dict[str, Any]:
     """Analyze observed spans for makespan, concurrency, and CoZ virtual-speedup sensitivity."""
     if not spans:
-        return {
+        empty_res: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "tool": "perfgate-critical-path",
             "version": __version__,
@@ -833,6 +853,9 @@ def analyze_spans(
             "makespan_ms": 0.0,
             "categories": [],
         }
+        if epem_fallback_reason is not None:
+            empty_res["epem_fallback_reason"] = epem_fallback_reason
+        return empty_res
 
     t0 = min(s.start_ns for s in spans)
     t_end = max(s.end_ns for s in spans)
@@ -927,7 +950,7 @@ def analyze_spans(
         round(total_active_across_threads_ns / makespan_ns, 3) if makespan_ns > 0 else 0.0
     )
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "tool": "perfgate-critical-path",
         "version": __version__,
@@ -945,6 +968,9 @@ def analyze_spans(
         "threads": thread_summaries,
         "categories": category_reports,
     }
+    if epem_fallback_reason is not None:
+        result["epem_fallback_reason"] = epem_fallback_reason
+    return result
 
 
 def analyze_trace_file(
@@ -953,7 +979,7 @@ def analyze_trace_file(
     *,
     prefer_epem: bool = False,
 ) -> dict[str, Any]:
-    detected_fmt, spans, skipped, parser_backend = parse_trace_file(
+    detected_fmt, spans, skipped, parser_backend, epem_fallback_reason = _parse_trace_file_with_meta(
         trace_path, fmt=fmt, prefer_epem=prefer_epem
     )
     return analyze_spans(
@@ -962,6 +988,7 @@ def analyze_trace_file(
         source=str(Path(trace_path).resolve()),
         skipped_malformed_lines=skipped,
         parser_backend=parser_backend,
+        epem_fallback_reason=epem_fallback_reason,
     )
 
 

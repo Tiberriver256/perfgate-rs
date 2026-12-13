@@ -4,7 +4,8 @@ Detects:
   - PG001 (RUST-ASYNC-BLOCKING): Blocking `std::fs::*(...)`, `std::thread::sleep(...)`,
     synchronous `std::process::Command::new(...)`, or `std::net::TcpStream::connect(...)`
     (including file-level `use` aliases) inside `async fn` or `async [move] { ... }` blocks
-    (outside `spawn_blocking` and nested synchronous `fn` items).
+    (outside `spawn_blocking`, `block_in_place`, `std::thread::spawn`/`scope`/`Builder::spawn`,
+    and nested synchronous `fn` items).
   - PG002 (RUST-DISALLOWED-STARTUP-SPAWN): Configured disallowed subprocess spawns
     (from `perfgate.toml` / `--preset`) in production startup code.
   - PG003 (RUST-WINDOWS-UNIX-TOKIO): Unix-only Tokio/std APIs whose enclosing
@@ -162,7 +163,14 @@ _SYNC_FN_RE = re.compile(
     r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
 _ASYNC_BLOCK_RE = re.compile(r"\basync\s+(?:move\s+)?\{")
-_SPAWN_BLOCKING_RE = re.compile(r"\bspawn_blocking\s*\(")
+_OFF_EXECUTOR_DIRECT_RE = re.compile(
+    r"\b(?:spawn_blocking|block_in_place|(?:std::)?thread::(?:spawn|scope))(?:::<[^>]*>)?\s*\("
+)
+_THREAD_BUILDER_RE = re.compile(r"\b(?:std::)?thread::Builder::new\s*\(")
+_METHOD_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
+_TURBOFISH_RE = re.compile(r"::<[^>]*>")
+
+_TEST_PATH_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples"})
 
 _USE_STD_FS_MOD_RE = re.compile(r"\buse\s+std::fs(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;")
 _USE_STD_FS_ITEMS_RE = re.compile(
@@ -186,6 +194,68 @@ class Finding:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _is_test_or_example_path(rel_path: str) -> bool:
+    """Return True if `rel_path` matches Rust test/bench/example directory or filename conventions."""
+    parts = Path(rel_path.replace("\\", "/")).parts
+    if not parts:
+        return False
+    if any(part in _TEST_PATH_DIRS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    return name == "tests.rs" or name.endswith("_tests.rs") or name.endswith("_test.rs")
+
+
+def _collect_off_executor_spans(masked: str) -> list[tuple[int, int]]:
+    """Collect call spans for closures executed off the async executor thread.
+
+    Covers:
+      - `spawn_blocking(...)` / `tokio::task::spawn_blocking(...)`
+      - `block_in_place(...)` / `tokio::task::block_in_place(...)`
+      - `std::thread::spawn(...)` / `thread::spawn(...)`
+      - `std::thread::scope(...)` / `thread::scope(...)`
+      - `std::thread::Builder::new()...spawn(...)` / `thread::Builder::new()...spawn(...)`
+    """
+    spans: list[tuple[int, int]] = []
+    n = len(masked)
+
+    for m in _OFF_EXECUTOR_DIRECT_RE.finditer(masked):
+        open_paren = m.end() - 1
+        close_paren = find_matching_paren(masked, open_paren)
+        spans.append((m.start(), close_paren + 1))
+
+    for m in _THREAD_BUILDER_RE.finditer(masked):
+        pos = find_matching_paren(masked, m.end() - 1) + 1
+        while pos < n:
+            while pos < n and masked[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n or masked[pos] != ".":
+                break
+            pos += 1
+            while pos < n and masked[pos] in " \t\r\n":
+                pos += 1
+            mm = _METHOD_IDENT_RE.match(masked, pos)
+            if not mm:
+                break
+            method = mm.group(1)
+            pos = mm.end()
+            while pos < n and masked[pos] in " \t\r\n":
+                pos += 1
+            tm = _TURBOFISH_RE.match(masked, pos)
+            if tm:
+                pos = tm.end()
+                while pos < n and masked[pos] in " \t\r\n":
+                    pos += 1
+            if pos >= n or masked[pos] != "(":
+                break
+            close_paren = find_matching_paren(masked, pos)
+            if method in ("spawn", "spawn_scoped"):
+                spans.append((m.start(), close_paren + 1))
+                break
+            pos = close_paren + 1
+
+    return spans
 
 
 def _item_span_after_attr(masked: str, attr_start: int, attr_end: int) -> tuple[int, int] | None:
@@ -396,12 +466,8 @@ def scan_rust_source(
         # Strictly test-only iff `And(*stack, Not(test))` is UNSAT
         return not prod_cache[stack]
 
-    # Collect spawn_blocking(...) call spans so blocking calls inside them are allowed.
-    spawn_blocking_spans: list[tuple[int, int]] = []
-    for m in _SPAWN_BLOCKING_RE.finditer(masked):
-        open_paren = m.end() - 1
-        close_paren = find_matching_paren(masked, open_paren)
-        spawn_blocking_spans.append((m.start(), close_paren + 1))
+    # Collect off-executor closure spans (spawn_blocking, block_in_place, std::thread::spawn/scope/Builder::spawn).
+    off_executor_spans = _collect_off_executor_spans(masked)
 
     all_blocking_patterns = list(_BLOCKING_PATTERNS) + _collect_imported_blocking_patterns(masked)
 
@@ -432,7 +498,7 @@ def scan_rust_source(
                 abs_off = brace_pos + bm.start()
                 if (abs_off, label) in seen_blocking_offsets:
                     continue
-                if _in_any_span(abs_off, spawn_blocking_spans):
+                if _in_any_span(abs_off, off_executor_spans):
                     continue
                 if _in_any_span(abs_off, nested_sync_spans):
                     continue
@@ -612,6 +678,7 @@ def run_hygiene(
     git_ref: str | None = None,
     *,
     force_heuristic_cfg: bool = False,
+    include_tests: bool = False,
 ) -> dict[str, Any]:
     """Scan a Rust file or repository and return structured results."""
     target_path = Path(target).resolve()
@@ -636,6 +703,8 @@ def run_hygiene(
                 try:
                     display_rel = str(full_path.relative_to(target_path)).replace("\\", "/")
                 except ValueError:
+                    continue
+                if not include_tests and _is_test_or_example_path(display_rel):
                     continue
             else:
                 if full_path != target_path:
@@ -685,6 +754,8 @@ def run_hygiene(
             rs_files = sorted(target_path.rglob("*.rs"))
         for fp in rs_files:
             rel = str(fp.relative_to(repo_root)).replace("\\", "/")
+            if target_path.is_dir() and not include_tests and _is_test_or_example_path(rel):
+                continue
             if matches_any_glob(rel, cfg.hygiene.ignore_globs):
                 continue
             scanned_files += 1
@@ -706,6 +777,7 @@ def run_hygiene(
         "target": str(target_path),
         "config_source": cfg.source_path,
         "git_diff": git_diff,
+        "include_tests": include_tests,
         "scanned_files": scanned_files,
         "summary": {
             "total": len(findings),

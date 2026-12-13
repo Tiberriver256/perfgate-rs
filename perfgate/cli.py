@@ -138,6 +138,7 @@ def _cmd_hygiene(args: argparse.Namespace) -> int:
         git_diff=args.git_diff,
         git_ref=args.git_ref,
         force_heuristic_cfg=args.heuristic_cfg,
+        include_tests=args.include_tests,
     )
     if args.sarif:
         sarif_doc = hygiene.to_sarif(res)
@@ -379,6 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyg.add_argument("--preset", default=None, help="Preset name or path (e.g. codex or perfgate/presets/codex.toml)")
     p_hyg.add_argument("--git-diff", action="store_true", help="Scope scan to lines changed in git diff")
     p_hyg.add_argument("--git-ref", default=None, help="Optional git ref for --git-diff (e.g. origin/main)")
+    p_hyg.add_argument(
+        "--include-tests",
+        action="store_true",
+        default=False,
+        help="Include test/bench/example files (tests/, benches/, examples/, tests.rs, *_test.rs, *_tests.rs) when scanning directories",
+    )
     p_hyg.add_argument("--heuristic-cfg", action="store_true", help="Force pure-Python heuristic #[cfg] fallback instead of Z3")
     p_hyg.add_argument("--json", action="store_true", help="Emit JSON report")
     p_hyg.add_argument("--json-out", default=None, help="Write JSON report to file")
