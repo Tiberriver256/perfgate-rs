@@ -37,6 +37,7 @@ ignore_globs = [
   "**/*_test_support.rs",
   "**/test_fixtures.rs",
   "**/test_backend.rs",
+  "cli/src/doctor.rs",
   "cli/src/doctor/**",
   "cli/src/desktop_app/**",
   "app-server-daemon/**",

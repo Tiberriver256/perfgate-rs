@@ -3,7 +3,7 @@
 Detects:
   - PG001 (RUST-ASYNC-BLOCKING): Blocking `std::fs::*(...)`, `std::thread::sleep(...)`,
     synchronous `std::process::Command::new(...)`, `std::net::TcpStream::connect(...)`,
-    blocking `Path` methods (`.canonicalize()`, `.exists()`, `.symlink_metadata()`),
+    blocking `Path` methods (`.canonicalize()`, `.exists()`, `.try_exists()`, `.symlink_metadata()`),
     and blocking crate calls (`tempfile`, `fs_err`, `walkdir`, `ignore`, `reqwest::blocking`,
     `rusqlite::Connection::open*`), including file-level `use` aliases, inside `async fn`
     or `async [move] { ... }` blocks (outside `spawn_blocking`, `block_in_place`,
@@ -19,9 +19,14 @@ Detects:
   - PG005 (RUST-DIFF-SECURITY-GUARD-REMOVED): Configured protected security guard symbols
     removed in a `--git-diff` hunk without re-addition.
   - PG006 (RUST-STAT-OPEN-DOUBLE-SCAN): Intra-function TOCTOU stat-then-open double-scan
-    (`Path::exists()`/`is_file()`/`is_dir()` or `fs::try_exists()`/`fs::exists()` followed
-    within 15 lines by `read_to_string`/`read_dir`/`fs::read`/`File::open`/`fs::metadata`/
-    `fs::symlink_metadata` on the same path), which triggers redundant AV/kernel scans.
+    (`Path::exists()`/`is_file()`/`is_dir()`, `fs::try_exists()`/`fs::exists()`, or unguarded
+    `fs::metadata()`/`fs::symlink_metadata()` followed within 15 lines by open/read on the
+    same path, as well as redundant `get_metadata()`/`fs::metadata()` double-stats within
+    25 lines on the same path stem), which triggers redundant AV/kernel scans.
+  - PG007 (RUST-SPECULATIVE-BUFFERED-FIRST-MATCH): Speculative `.buffered(N)` /
+    `.buffer_unordered(N)` stream over I/O/probes (or large/constant concurrency) immediately
+    followed by a short-circuiting first-match consumer loop (`while let Some(...) = ...next().await`
+    with conditional `return`/`break`), which spawns unneeded speculative I/O work.
 
 Caveats:
   This gate is a fast lexical/syntactic scanner with symbolic `#[cfg(...)]`
@@ -35,6 +40,7 @@ symbols come from `PerfGateConfig`.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -68,6 +74,7 @@ RULE_WINDOWS_UNIX_TOKIO = "RUST-WINDOWS-UNIX-TOKIO"
 RULE_TROJAN_SOURCE = "RUST-TROJAN-SOURCE-UNICODE"
 RULE_DIFF_SECURITY_GUARD = "RUST-DIFF-SECURITY-GUARD-REMOVED"
 RULE_STAT_OPEN_DOUBLE_SCAN = "RUST-STAT-OPEN-DOUBLE-SCAN"
+RULE_SPECULATIVE_BUFFERED_FIRST_MATCH = "RUST-SPECULATIVE-BUFFERED-FIRST-MATCH"
 
 LEXICAL_CAVEATS: tuple[str, ...] = (
     "Lexical/syntactic scanner with symbolic #[cfg(...)] checking; does not expand macros or resolve cross-crate re-exports.",
@@ -131,12 +138,24 @@ RULES_METADATA: dict[str, dict[str, str]] = {
     RULE_STAT_OPEN_DOUBLE_SCAN: {
         "id": RULE_STAT_OPEN_DOUBLE_SCAN,
         "name": "StatOpenDoubleScan",
-        "shortDescription": "TOCTOU stat probe immediately followed by open/read on the same path",
+        "shortDescription": "TOCTOU stat probe immediately followed by open/read or duplicate stat on the same path",
         "fullDescription": (
-            "Checking Path::exists()/is_file()/is_dir() or fs::try_exists() and then "
-            "opening/reading the same path within a few lines performs a redundant stat() "
-            "and triggers double endpoint-security scans. Open or read directly and handle "
-            "io::ErrorKind::NotFound."
+            "Checking Path::exists()/is_file()/is_dir(), fs::try_exists(), or unguarded "
+            "fs::metadata() and then opening/reading or re-statting the same path within a "
+            "few lines performs a redundant stat() and triggers double endpoint-security scans. "
+            "Open or read directly and handle io::ErrorKind::NotFound, or reuse the first metadata."
+        ),
+        "defaultLevel": "warning",
+    },
+    RULE_SPECULATIVE_BUFFERED_FIRST_MATCH: {
+        "id": RULE_SPECULATIVE_BUFFERED_FIRST_MATCH,
+        "name": "SpeculativeBufferedFirstMatch",
+        "shortDescription": "Speculative .buffered()/.buffer_unordered() stream consumed by a short-circuiting first-match loop",
+        "fullDescription": (
+            "Buffering a large or I/O-heavy stream with .buffered(N) or .buffer_unordered(N) "
+            "and then returning/breaking on the first match in a `while let Some(...) = ...next().await` "
+            "loop launches up to N speculative I/O probes whose results are discarded. Use small "
+            "adaptive waves or sequential probing on local filesystems."
         ),
         "defaultLevel": "warning",
     },
@@ -158,6 +177,7 @@ BIDI_CODEPOINTS: frozenset[int] = frozenset(
         0x2069,  # POP DIRECTIONAL ISOLATE
     }
 )
+_BIDI_RE = re.compile("[" + "".join(chr(cp) for cp in sorted(BIDI_CODEPOINTS)) + "]")
 
 _BLOCKING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("std::fs", re.compile(r"\bstd::fs::[a-z_][A-Za-z0-9_]*\s*\(")),
@@ -169,11 +189,13 @@ _BLOCKING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # High-precision blocking Path syscall methods (post-match guard rejects `.await`)
     ("Path::canonicalize", re.compile(r"\.canonicalize\s*\(\s*\)")),
     ("Path::exists", re.compile(r"\.exists\s*\(\s*\)")),
+    ("Path::try_exists", re.compile(r"\.\s*try_exists\s*\(\s*\)")),
     ("Path::symlink_metadata", re.compile(r"\.symlink_metadata\s*\(\s*\)")),
     # Globally unambiguous blocking crate calls
     ("tempfile::NamedTempFile", re.compile(r"\btempfile::NamedTempFile::new(?:_in)?\s*\(")),
     ("tempfile::TempDir", re.compile(r"\btempfile::TempDir::new(?:_in)?\s*\(")),
     ("tempfile::tempfile", re.compile(r"\btempfile::tempfile(?:_in)?\s*\(")),
+    ("tempfile::Builder", re.compile(r"\btempfile::Builder::new\s*\(")),
     ("fs_err", re.compile(r"\bfs_err::[a-z_][A-Za-z0-9_]*\s*\(")),
     ("fs_err::File", re.compile(r"\bfs_err::File::(?:open|create|create_new|options)\s*\(")),
     ("fs_err::OpenOptions", re.compile(r"\bfs_err::OpenOptions::new\s*\(")),
@@ -208,6 +230,10 @@ _THREAD_BUILDER_RE = re.compile(r"\b(?:std::)?thread::Builder::new\s*\(")
 _METHOD_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
 _TURBOFISH_RE = re.compile(r"::<[^>]*>")
 _MOD_DECL_RE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+
+_ATTR_OR_BRACE_RE = re.compile(r"[{}#]")
+_ATTR_TEST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", flags=re.DOTALL)
+_ATTR_CFG_RE = re.compile(r"^cfg\s*\((.*)\)\s*$", flags=re.DOTALL)
 
 _TEST_PATH_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples"})
 _TEST_SUPPORT_NAMES: frozenset[str] = frozenset(
@@ -244,11 +270,15 @@ _AWAIT_SUFFIX_RE = re.compile(r"\s*(?:\?\s*)?\.await\b")
 _PG006_METHOD_PROBE_RE = re.compile(
     r"(?P<recv>[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_path|as_ref|to_path_buf|clone)\(\s*\))*)\s*\.\s*(?P<method>exists|is_file|is_dir)\s*\(\s*\)"
 )
-_PG006_FN_PROBE_RE = re.compile(
-    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>try_exists|exists)\s*\((?P<arg>[^()]+)\)"
+_PG006_FN_PROBE_OPEN_RE = re.compile(
+    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>try_exists|exists)\s*\("
 )
-_PG006_OPEN_RE = re.compile(
-    r"\b(?:(?:std|tokio|fs_err)::)?(?:fs::(?P<fs_fn>read_to_string|read_dir|read|metadata|symlink_metadata)|File::(?P<file_fn>open))\s*\((?P<arg>[^()]+)\)"
+_PG006_FS_METADATA_OPEN_RE = re.compile(
+    r"\b(?:(?:std|tokio|fs_err)::)?fs::(?P<method>metadata|symlink_metadata)\s*\("
+)
+_PG006_GET_METADATA_OPEN_RE = re.compile(r"(?:\.\s*|\b)get_metadata\s*\(")
+_PG006_OPEN_CALL_RE = re.compile(
+    r"\b(?:(?:std|tokio|fs_err)::)?(?:fs::(?P<fs_fn>read_to_string|read_dir|read|metadata|symlink_metadata)|File::(?P<file_fn>open))\s*\("
 )
 _PG006_METADATA_RECEIVERS: frozenset[str] = frozenset(
     {"meta", "metadata", "md", "file_type", "ft", "entry", "stat"}
@@ -260,7 +290,33 @@ _PG006_EARLY_EXIT_RE = re.compile(r"\b(?:return|continue|break|bail!)\b")
 _PG006_METADATA_CHAIN_RE = re.compile(
     r"(?:\.(?:symlink_)?metadata\s*\(|\.(?:file_type)\s*\(|\.is_ok_and\s*\(\s*\|)"
 )
+_PG006_SIZE_OR_SYMLINK_GUARD_RE = re.compile(r"\.\s*(?:len|is_symlink)\s*\(\s*\)")
+_PG006_IS_DIR_CHECK_RE = re.compile(r"\.\s*is_dir\s*\(\s*\)")
+_PG006_IS_FILE_CHECK_RE = re.compile(r"\.\s*is_file\s*\(\s*\)")
 _PG006_NORM_PATH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+# PG007 (RUST-SPECULATIVE-BUFFERED-FIRST-MATCH) patterns and guards
+_PG007_BUFFERED_RE = re.compile(r"\.\s*(?P<op>buffered|buffer_unordered)\s*\(")
+_PG007_DRAIN_CHAIN_RE = re.compile(
+    r"\s*\.\s*(?:collect|try_collect|for_each|try_for_each|fold|try_fold)\b"
+)
+_PG007_CONST_ARG_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9_]+$")
+_PG007_INT_ARG_RE = re.compile(r"^([0-9][0-9_]*)(?:usize|u32|u64|isize|i32|i64)?$")
+_PG007_IO_STREAM_RE = re.compile(
+    r"\b(?:get_metadata|symlink_metadata|metadata|open|read|read_to_string|read_dir|stat|Command|fetch|request|probe|probes)\b",
+    re.IGNORECASE,
+)
+_PG007_WHILE_SOME_RE = re.compile(r"\bwhile\s+let\s+Some\s*\(")
+_PG007_NEXT_AWAIT_BRACE_RE = re.compile(
+    r"\s*=\s*(?P<rhs>[^;{]*?)\.(?:try_)?next\s*\(\s*\)\s*\.await\s*\{",
+    re.DOTALL,
+)
+_PG007_IF_RE = re.compile(r"\bif\b")
+_PG007_IF_LET_ERR_RE = re.compile(r"\s*let\s+Err\s*\(")
+_PG007_SHORT_CIRCUIT_RE = re.compile(r"\b(?:return|break)\b")
+_PG007_LET_BINDING_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*"
+)
 
 
 @dataclass(frozen=True)
@@ -467,37 +523,39 @@ def _collect_off_executor_spans(masked: str) -> list[tuple[int, int]]:
         close_paren = find_matching_paren(masked, open_paren)
         spans.append((m.start(), close_paren + 1))
 
-    for m in _THREAD_BUILDER_RE.finditer(masked):
-        pos = find_matching_paren(masked, m.end() - 1) + 1
-        while pos < n:
-            while pos < n and masked[pos] in " \t\r\n":
-                pos += 1
-            if pos >= n or masked[pos] != ".":
-                break
-            pos += 1
-            while pos < n and masked[pos] in " \t\r\n":
-                pos += 1
-            mm = _METHOD_IDENT_RE.match(masked, pos)
-            if not mm:
-                break
-            method = mm.group(1)
-            pos = mm.end()
-            while pos < n and masked[pos] in " \t\r\n":
-                pos += 1
-            tm = _TURBOFISH_RE.match(masked, pos)
-            if tm:
-                pos = tm.end()
+    if "Builder::new" in masked:
+        for m in _THREAD_BUILDER_RE.finditer(masked):
+            pos = find_matching_paren(masked, m.end() - 1) + 1
+            while pos < n:
                 while pos < n and masked[pos] in " \t\r\n":
                     pos += 1
-            if pos >= n or masked[pos] != "(":
-                break
-            close_paren = find_matching_paren(masked, pos)
-            if method in ("spawn", "spawn_scoped"):
-                spans.append((m.start(), close_paren + 1))
-                break
-            pos = close_paren + 1
+                if pos >= n or masked[pos] != ".":
+                    break
+                pos += 1
+                while pos < n and masked[pos] in " \t\r\n":
+                    pos += 1
+                mm = _METHOD_IDENT_RE.match(masked, pos)
+                if not mm:
+                    break
+                method = mm.group(1)
+                pos = mm.end()
+                while pos < n and masked[pos] in " \t\r\n":
+                    pos += 1
+                tm = _TURBOFISH_RE.match(masked, pos)
+                if tm:
+                    pos = tm.end()
+                    while pos < n and masked[pos] in " \t\r\n":
+                        pos += 1
+                if pos >= n or masked[pos] != "(":
+                    break
+                close_paren = find_matching_paren(masked, pos)
+                if method in ("spawn", "spawn_scoped"):
+                    spans.append((m.start(), close_paren + 1))
+                    break
+                pos = close_paren + 1
 
-    spans.extend(_collect_same_file_off_executor_wrappers(masked, spans))
+    if spans:
+        spans.extend(_collect_same_file_off_executor_wrappers(masked, spans))
     return spans
 
 
@@ -570,54 +628,82 @@ def _collect_attribute_scopes(
     source: str,
     masked: str,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int, str]]]:
-    """Scan outer (`#[...]`) and inner (`#![...]`) attributes to collect test and `cfg(...)` spans."""
+    """Scan outer (`#[...]`) and inner (`#![...]`) attributes to collect test and `cfg(...)` spans.
+
+    Uses a C-level `{`/`}`/`#` scan with an $O(N)$ brace stack and checks `raw_attr` against
+    `test` / `cfg(...)` before computing item spans or matching closing braces.
+    """
+    if "#" not in masked:
+        return [], []
     explicit_test_spans: list[tuple[int, int]] = []
     cfg_spans: list[tuple[int, int, str]] = []
     n = len(masked)
-    brace_stack: list[tuple[int, int]] = []
-    i = 0
-    while i < n:
+    track_inner_stack = "#!" in masked
+    open_braces: list[int] = []
+    brace_depth = 0
+    brace_close_cache: dict[int, int] = {}
+    skip_until = 0
+
+    for m in _ATTR_OR_BRACE_RE.finditer(masked):
+        i = m.start()
+        if i < skip_until:
+            continue
         ch = masked[i]
         if ch == "{":
-            close_brace = find_matching_brace(masked, i)
-            brace_stack.append((i, close_brace + 1))
-            i += 1
+            brace_depth += 1
+            if track_inner_stack:
+                open_braces.append(i)
             continue
         if ch == "}":
-            if brace_stack:
-                brace_stack.pop()
-            i += 1
+            if brace_depth > 0:
+                brace_depth -= 1
+            if track_inner_stack and open_braces:
+                open_braces.pop()
             continue
-        if ch == "#":
-            j = i + 1
+
+        # ch == "#"
+        j = i + 1
+        while j < n and masked[j] in " \t\r\n":
+            j += 1
+        is_inner = False
+        if j < n and masked[j] == "!":
+            is_inner = True
+            j += 1
             while j < n and masked[j] in " \t\r\n":
                 j += 1
-            is_inner = False
-            if j < n and masked[j] == "!":
-                is_inner = True
-                j += 1
-                while j < n and masked[j] in " \t\r\n":
-                    j += 1
-            if j < n and masked[j] == "[":
-                close_b = find_matching_bracket(masked, j)
-                raw_attr = source[j + 1 : close_b].strip()
-                if is_inner:
-                    span: tuple[int, int] | None = brace_stack[-1] if brace_stack else (0, n)
-                else:
-                    span = _item_span_after_attr(
-                        masked, i, close_b + 1, in_brace_block=bool(brace_stack)
-                    )
-                if re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\(.*\))?$", raw_attr, flags=re.DOTALL):
-                    if span:
-                        explicit_test_spans.append(span)
-                else:
-                    cfg_m = re.match(r"^cfg\s*\((.*)\)\s*$", raw_attr, flags=re.DOTALL)
-                    if cfg_m:
-                        if span:
-                            cfg_spans.append((span[0], span[1], cfg_m.group(1).strip()))
-                i = close_b + 1
+        if j < n and masked[j] == "[":
+            close_b = find_matching_bracket(masked, j)
+            skip_until = close_b + 1
+            raw_attr = source[j + 1 : close_b].strip()
+            is_test_attr = bool(_ATTR_TEST_RE.match(raw_attr))
+            cfg_m = None if is_test_attr else _ATTR_CFG_RE.match(raw_attr)
+            if not is_test_attr and not cfg_m:
                 continue
-        i += 1
+
+            if is_inner:
+                if track_inner_stack and open_braces:
+                    open_pos = open_braces[-1]
+                    close_pos = brace_close_cache.get(open_pos)
+                    if close_pos is None:
+                        close_pos = find_matching_brace(masked, open_pos)
+                        brace_close_cache[open_pos] = close_pos
+                    span: tuple[int, int] | None = (open_pos, close_pos + 1)
+                elif brace_depth > 0:
+                    # Fallback for rare whitespace `# ! [` inner attribute
+                    span = (0, n)
+                else:
+                    span = (0, n)
+            else:
+                span = _item_span_after_attr(
+                    masked, i, close_b + 1, in_brace_block=(brace_depth > 0)
+                )
+
+            if span:
+                if is_test_attr:
+                    explicit_test_spans.append(span)
+                elif cfg_m:
+                    cfg_spans.append((span[0], span[1], cfg_m.group(1).strip()))
+
     return explicit_test_spans, cfg_spans
 
 
@@ -791,8 +877,10 @@ def _collect_imported_blocking_patterns(masked: str) -> list[tuple[str, re.Patte
 
 def _collect_nested_sync_fn_spans(masked: str, body_start: int, body_end: int) -> list[tuple[int, int]]:
     """Find synchronous `fn` bodies defined inside an async scope so they are not treated as async."""
-    spans: list[tuple[int, int]] = []
     sub = masked[body_start : body_end + 1]
+    if "fn " not in sub:
+        return []
+    spans: list[tuple[int, int]] = []
     for m in _SYNC_FN_RE.finditer(sub):
         prefix = sub[max(0, m.start() - 16) : m.start()]
         if re.search(r"\basync\s+$", prefix):
@@ -837,13 +925,38 @@ def _normalize_pg006_path(expr: str) -> str | None:
         s = s[1:-1].strip()
     s = re.sub(r"^&(?:mut\s+)?", "", s).strip()
     while True:
-        new_s = re.sub(r"\.(?:as_path|as_ref|to_path_buf|clone)\s*\(\s*\)\s*$", "", s).strip()
+        new_s = re.sub(r"\.(?:uri|as_path|as_ref|to_path_buf|clone)\s*\(\s*\)\s*$", "", s).strip()
         if new_s == s:
             break
         s = new_s
     if not _PG006_NORM_PATH_RE.match(s):
         return None
     return s
+
+
+def _normalize_pg006_stem(expr: str) -> str | None:
+    """Normalize a path expression down to a shared stem for redundant metadata double-stat detection."""
+    norm = _normalize_pg006_path(expr)
+    if not norm:
+        return None
+    stem = norm
+    if stem.endswith("_uri") and len(stem) > 4:
+        stem = stem[:-4]
+    elif stem.endswith("_path") and len(stem) > 5:
+        stem = stem[:-5]
+    return stem
+
+
+def _extract_first_call_arg(masked: str, open_paren: int) -> tuple[str, int] | None:
+    """Return `(first_arg_text, close_paren)` for a call starting at `open_paren`."""
+    close_p = find_matching_paren(masked, open_paren)
+    if close_p <= open_paren:
+        return None
+    inner = masked[open_paren + 1 : close_p]
+    parts = _split_top_level_commas(inner)
+    if not parts:
+        return None
+    return parts[0][2], close_p
 
 
 def _positive_exists_early_exit_end(
@@ -873,6 +986,19 @@ def _positive_exists_early_exit_end(
     return None
 
 
+def _pg006_remediation_hint(probe_label: str, between: str = "") -> str:
+    """Return tailored remediation guidance for PG006 findings."""
+    if probe_label == ".is_dir()" or (
+        probe_label.startswith("fs::") and _PG006_IS_DIR_CHECK_RE.search(between)
+    ):
+        return "open/read directly and handle ErrorKind::NotFound | ErrorKind::NotADirectory"
+    if probe_label == ".is_file()" or (
+        probe_label.startswith("fs::") and _PG006_IS_FILE_CHECK_RE.search(between)
+    ):
+        return "open/read directly and handle ErrorKind::NotFound | ErrorKind::IsADirectory"
+    return "open/read directly and handle ErrorKind::NotFound"
+
+
 def _scan_pg006_double_scans(
     source: str,
     masked: str,
@@ -881,9 +1007,23 @@ def _scan_pg006_double_scans(
     is_strictly_test_only: Any,
     allow_in_cfg_test: bool,
 ) -> list[Finding]:
-    """PG006: detect intra-function stat-then-open double-scans within 0..=15 lines."""
-    if "exists" not in masked and "is_file" not in masked and "is_dir" not in masked:
+    """PG006: detect intra-function stat-then-open double-scans and redundant metadata double-stats."""
+    has_stat_token = (
+        "exists" in masked
+        or "is_file" in masked
+        or "is_dir" in masked
+        or "metadata" in masked
+    )
+    if not has_stat_token:
         return []
+    has_followup_token = (
+        "read" in masked
+        or "open" in masked
+        or "metadata" in masked
+    )
+    if not has_followup_token:
+        return []
+
     out: list[Finding] = []
     seen: set[tuple[int, str]] = set()
 
@@ -901,100 +1041,406 @@ def _scan_pg006_double_scans(
         body_end = find_matching_brace(masked, brace_pos)
         body = masked[brace_pos : body_end + 1]
 
-        # Collect candidate probes: (abs_start, abs_end, line_no, norm_path, probe_label, early_exit_end)
+        if (
+            "exists" not in body
+            and "is_file" not in body
+            and "is_dir" not in body
+            and "metadata" not in body
+        ):
+            continue
+        if "read" not in body and "open" not in body and "metadata" not in body:
+            continue
+
+        # 1) Collect classic existence/type probes:
+        #    (abs_start, abs_end, line_no, norm_path, probe_label, early_exit_end)
         probes: list[tuple[int, int, int, str, str, int | None]] = []
-        for pm in _PG006_METHOD_PROBE_RE.finditer(body):
-            abs_start = brace_pos + pm.start()
-            abs_end = brace_pos + pm.end()
-            if allow_in_cfg_test and is_strictly_test_only(abs_start):
-                continue
-            recv = pm.group("recv")
-            method = pm.group("method")
-            norm = _normalize_pg006_path(recv)
-            if not norm:
-                continue
-            # Guard (c): Metadata / FileType receiver guard
-            last_seg = norm.rsplit(".", 1)[-1].lower()
-            if (
-                last_seg in _PG006_METADATA_RECEIVERS
-                or "metadata" in last_seg
-                or "file_type" in last_seg
-            ):
-                continue
-            line_no, _ = offset_to_line_col(source, abs_start)
-            line_txt = _snippet(line_no)
-            if _PG006_METADATA_CHAIN_RE.search(line_txt):
-                continue
-            early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
-            probes.append((abs_start, abs_end, line_no, norm, f".{method}()", early_exit_end))
-
-        for pm in _PG006_FN_PROBE_RE.finditer(body):
-            abs_start = brace_pos + pm.start()
-            abs_end = brace_pos + pm.end()
-            if allow_in_cfg_test and is_strictly_test_only(abs_start):
-                continue
-            norm = _normalize_pg006_path(pm.group("arg"))
-            if not norm:
-                continue
-            early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
-            line_no, _ = offset_to_line_col(source, abs_start)
-            probes.append(
-                (abs_start, abs_end, line_no, norm, f"fs::{pm.group('method')}()", early_exit_end)
-            )
-
-        if not probes:
-            continue
-
-        # Collect candidate opens/reads: (abs_start, line_no, norm_path, open_label)
-        opens: list[tuple[int, int, str, str]] = []
-        for om in _PG006_OPEN_RE.finditer(body):
-            abs_start = brace_pos + om.start()
-            norm = _normalize_pg006_path(om.group("arg"))
-            if not norm:
-                continue
-            line_no, _ = offset_to_line_col(source, abs_start)
-            op_name = om.group("fs_fn") or f"File::{om.group('file_fn')}"
-            opens.append((abs_start, line_no, norm, op_name))
-
-        if not opens:
-            continue
-
-        for p_start, p_end, p_line, p_path, p_label, early_exit_end in probes:
-            if (p_line, p_path) in seen:
-                continue
-            for o_start, o_line, o_path, o_label in opens:
-                if o_start <= p_end:
+        if "exists" in body or "is_file" in body or "is_dir" in body:
+            for pm in _PG006_METHOD_PROBE_RE.finditer(body):
+                abs_start = brace_pos + pm.start()
+                abs_end = brace_pos + pm.end()
+                if allow_in_cfg_test and is_strictly_test_only(abs_start):
                     continue
-                if o_path != p_path:
+                recv = pm.group("recv")
+                method = pm.group("method")
+                norm = _normalize_pg006_path(recv)
+                if not norm:
                     continue
-                if o_line - p_line > 15:
+                # Guard (c): Metadata / FileType receiver guard
+                last_seg = norm.rsplit(".", 1)[-1].lower()
+                if (
+                    last_seg in _PG006_METADATA_RECEIVERS
+                    or "metadata" in last_seg
+                    or "file_type" in last_seg
+                ):
                     continue
-                # Guard (a): positive-exists early-exit guard applies to opens AFTER the early-exit block
-                if early_exit_end is not None and o_start > early_exit_end:
+                line_no, _ = offset_to_line_col(source, abs_start)
+                line_txt = _snippet(line_no)
+                if _PG006_METADATA_CHAIN_RE.search(line_txt):
                     continue
-                # Guard (b): intervening mutation guard
-                between = masked[p_end:o_start]
-                if _PG006_MUTATION_RE.search(between):
-                    break
-                seen.add((p_line, p_path))
-                _, p_col = offset_to_line_col(source, p_start)
-                out.append(
-                    Finding(
-                        rule_id=RULE_STAT_OPEN_DOUBLE_SCAN,
-                        severity="warning",
-                        file=rel_path,
-                        line=p_line,
-                        column=p_col,
-                        message=(
-                            f"TOCTOU stat-then-open double-scan on `{p_path}`: "
-                            f"`{p_label}` followed by `{o_label}` at line {o_line} "
-                            "(open/read directly and handle ErrorKind::NotFound)"
-                        ),
-                        snippet=_snippet(p_line),
-                        in_cfg_test=False,
-                    )
+                early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
+                probes.append((abs_start, abs_end, line_no, norm, f".{method}()", early_exit_end))
+
+            for pm in _PG006_FN_PROBE_OPEN_RE.finditer(body):
+                abs_start = brace_pos + pm.start()
+                if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                extracted = _extract_first_call_arg(masked, brace_pos + pm.end() - 1)
+                if not extracted:
+                    continue
+                arg_text, close_p = extracted
+                norm = _normalize_pg006_path(arg_text)
+                if not norm:
+                    continue
+                abs_end = close_p + 1
+                early_exit_end = _positive_exists_early_exit_end(masked, abs_start, abs_end, body_end)
+                line_no, _ = offset_to_line_col(source, abs_start)
+                probes.append(
+                    (abs_start, abs_end, line_no, norm, f"fs::{pm.group('method')}()", early_exit_end)
                 )
+
+        # 2) Collect fs::metadata / fs::symlink_metadata and get_metadata calls:
+        #    (abs_start, abs_end, line_no, norm_path, stem, label, is_fs_meta)
+        meta_calls: list[tuple[int, int, int, str, str, str, bool]] = []
+        if "metadata" in body:
+            for mm in _PG006_FS_METADATA_OPEN_RE.finditer(body):
+                abs_start = brace_pos + mm.start()
+                if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                extracted = _extract_first_call_arg(masked, brace_pos + mm.end() - 1)
+                if not extracted:
+                    continue
+                arg_text, close_p = extracted
+                norm = _normalize_pg006_path(arg_text)
+                stem = _normalize_pg006_stem(arg_text)
+                if not norm or not stem:
+                    continue
+                line_no, _ = offset_to_line_col(source, abs_start)
+                meta_calls.append(
+                    (abs_start, close_p + 1, line_no, norm, stem, f"fs::{mm.group('method')}()", True)
+                )
+
+            for gm in _PG006_GET_METADATA_OPEN_RE.finditer(body):
+                abs_start = brace_pos + gm.start()
+                if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                    continue
+                extracted = _extract_first_call_arg(masked, brace_pos + gm.end() - 1)
+                if not extracted:
+                    continue
+                arg_text, close_p = extracted
+                norm = _normalize_pg006_path(arg_text)
+                stem = _normalize_pg006_stem(arg_text)
+                if not norm or not stem:
+                    continue
+                line_no, _ = offset_to_line_col(source, abs_start)
+                meta_calls.append(
+                    (abs_start, close_p + 1, line_no, norm, stem, "get_metadata()", False)
+                )
+
+        # 3) Collect candidate opens/reads: (abs_start, line_no, norm_path, open_label)
+        opens: list[tuple[int, int, str, str]] = []
+        if "read" in body or "open" in body or "metadata" in body:
+            for om in _PG006_OPEN_CALL_RE.finditer(body):
+                abs_start = brace_pos + om.start()
+                extracted = _extract_first_call_arg(masked, brace_pos + om.end() - 1)
+                if not extracted:
+                    continue
+                arg_text, _ = extracted
+                norm = _normalize_pg006_path(arg_text)
+                if not norm:
+                    continue
+                line_no, _ = offset_to_line_col(source, abs_start)
+                op_name = om.group("fs_fn") or f"File::{om.group('file_fn')}"
+                opens.append((abs_start, line_no, norm, op_name))
+
+        # Pattern A: exists/is_file/is_dir/try_exists -> open/read/metadata (<= 15 lines)
+        if probes and opens:
+            for p_start, p_end, p_line, p_path, p_label, early_exit_end in probes:
+                if (p_line, p_path) in seen:
+                    continue
+                for o_start, o_line, o_path, o_label in opens:
+                    if o_start <= p_end:
+                        continue
+                    if o_path != p_path:
+                        continue
+                    if o_line - p_line > 15:
+                        continue
+                    if early_exit_end is not None and o_start > early_exit_end:
+                        continue
+                    between = masked[p_end:o_start]
+                    if _PG006_MUTATION_RE.search(between):
+                        break
+                    seen.add((p_line, p_path))
+                    _, p_col = offset_to_line_col(source, p_start)
+                    hint = _pg006_remediation_hint(p_label, between)
+                    out.append(
+                        Finding(
+                            rule_id=RULE_STAT_OPEN_DOUBLE_SCAN,
+                            severity="warning",
+                            file=rel_path,
+                            line=p_line,
+                            column=p_col,
+                            message=(
+                                f"TOCTOU stat-then-open double-scan on `{p_path}`: "
+                                f"`{p_label}` followed by `{o_label}` at line {o_line} "
+                                f"({hint})"
+                            ),
+                            snippet=_snippet(p_line),
+                            in_cfg_test=False,
+                        )
+                    )
+                    break
+
+        # Pattern B: unguarded fs::metadata / fs::symlink_metadata -> read/open (<= 15 lines)
+        if meta_calls and opens:
+            for m_start, m_end, m_line, m_norm, _m_stem, m_label, is_fs_meta in meta_calls:
+                if not is_fs_meta:
+                    continue
+                if (m_line, m_norm) in seen:
+                    continue
+                for o_start, o_line, o_path, o_label in opens:
+                    if o_label in ("metadata", "symlink_metadata"):
+                        continue
+                    if o_start <= m_end:
+                        continue
+                    if o_path != m_norm:
+                        continue
+                    if o_line - m_line > 15:
+                        continue
+                    between = masked[m_end:o_start]
+                    if _PG006_MUTATION_RE.search(between):
+                        break
+                    # Skip intentional size-cap (.len()) or symlink security (.is_symlink()) guards
+                    if _PG006_SIZE_OR_SYMLINK_GUARD_RE.search(between):
+                        continue
+                    seen.add((m_line, m_norm))
+                    _, m_col = offset_to_line_col(source, m_start)
+                    hint = _pg006_remediation_hint(m_label, between)
+                    out.append(
+                        Finding(
+                            rule_id=RULE_STAT_OPEN_DOUBLE_SCAN,
+                            severity="warning",
+                            file=rel_path,
+                            line=m_line,
+                            column=m_col,
+                            message=(
+                                f"Unguarded metadata-then-open double-scan on `{m_norm}`: "
+                                f"`{m_label}` followed by `{o_label}` at line {o_line} "
+                                f"({hint})"
+                            ),
+                            snippet=_snippet(m_line),
+                            in_cfg_test=False,
+                        )
+                    )
+                    break
+
+        # Pattern C: redundant get_metadata / fs::metadata double-stat on same stem (<= 25 lines)
+        if len(meta_calls) >= 2:
+            meta_calls.sort(key=lambda item: item[0])
+            for idx, (m1_start, m1_end, m1_line, m1_norm, m1_stem, m1_label, _) in enumerate(meta_calls):
+                if (m1_line, m1_norm) in seen or (m1_line, m1_stem) in seen:
+                    continue
+                for m2_start, _m2_end, m2_line, m2_norm, m2_stem, m2_label, _ in meta_calls[idx + 1 :]:
+                    if m2_start <= m1_end:
+                        continue
+                    if m2_line - m1_line > 25:
+                        break
+                    if m2_stem != m1_stem:
+                        continue
+                    between = masked[m1_end:m2_start]
+                    if _PG006_MUTATION_RE.search(between):
+                        break
+                    seen.add((m1_line, m1_norm))
+                    seen.add((m1_line, m1_stem))
+                    _, m1_col = offset_to_line_col(source, m1_start)
+                    out.append(
+                        Finding(
+                            rule_id=RULE_STAT_OPEN_DOUBLE_SCAN,
+                            severity="warning",
+                            file=rel_path,
+                            line=m1_line,
+                            column=m1_col,
+                            message=(
+                                f"Redundant metadata double-stat on `{m1_stem}`: "
+                                f"`{m1_label}` (`{m1_norm}`) followed by `{m2_label}` (`{m2_norm}`) "
+                                f"at line {m2_line} (reuse the earlier metadata result instead of re-statting)"
+                            ),
+                            snippet=_snippet(m1_line),
+                            in_cfg_test=False,
+                        )
+                    )
+                    break
+
+    return out
+
+
+def _is_large_or_const_buffer_arg(arg_str: str) -> bool:
+    """Return True if `.buffered(arg)` uses an integer literal > 8 or an uppercase constant."""
+    s = arg_str.strip()
+    if not s:
+        return False
+    im = _PG007_INT_ARG_RE.match(s)
+    if im:
+        try:
+            return int(im.group(1).replace("_", "")) > 8
+        except ValueError:
+            return False
+    return bool(_PG007_CONST_ARG_RE.match(s))
+
+
+def _loop_has_conditional_short_circuit(masked: str, loop_brace: int, loop_end: int) -> bool:
+    """Return True if a `while let Some(...)` loop body contains a conditional `return` or `break`
+    on a non-error hit (e.g. `if let Some(...) { return ... }`, `if cond { break; }`).
+    """
+    loop_body = masked[loop_brace + 1 : loop_end]
+    if "return" not in loop_body and "break" not in loop_body:
+        return False
+    n = len(masked)
+    for if_m in _PG007_IF_RE.finditer(loop_body):
+        abs_if_end = loop_brace + 1 + if_m.end()
+        # Skip `if let Err(...)` error-only propagation
+        if _PG007_IF_LET_ERR_RE.match(masked, abs_if_end):
+            continue
+        pos = abs_if_end
+        paren = 0
+        while pos < loop_end:
+            ch = masked[pos]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "{" and paren == 0:
+                if_close = find_matching_brace(masked, pos)
+                if _PG007_SHORT_CIRCUIT_RE.search(masked[pos + 1 : min(if_close, n)]):
+                    return True
                 break
+            elif ch == ";" and paren == 0:
+                break
+            pos += 1
+    return False
+
+
+def _scan_pg007_speculative_buffered(
+    source: str,
+    masked: str,
+    rel_path: str,
+    lines: list[str],
+    is_strictly_test_only: Any,
+    allow_in_cfg_test: bool,
+) -> list[Finding]:
+    """PG007: detect `.buffered(N)` / `.buffer_unordered(N)` followed within <= 30 lines by a
+    short-circuiting first-match `while let Some(...) = ...next().await` consumer loop.
+    """
+    if "buffered" not in masked and "buffer_unordered" not in masked:
+        return []
+
+    out: list[Finding] = []
+    seen_lines: set[int] = set()
+
+    def _snippet(line_no: int) -> str:
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()
+        return ""
+
+    for fn_m in _ANY_FN_RE.finditer(masked):
+        if allow_in_cfg_test and is_strictly_test_only(fn_m.start()):
+            continue
+        brace_pos = find_fn_body_brace(masked, fn_m.end())
+        if brace_pos == -1:
+            continue
+        body_end = find_matching_brace(masked, brace_pos)
+        body = masked[brace_pos : body_end + 1]
+        if "buffered" not in body and "buffer_unordered" not in body:
+            continue
+        if "while" not in body or ".await" not in body:
+            continue
+
+        for bm in _PG007_BUFFERED_RE.finditer(body):
+            abs_start = brace_pos + bm.start()
+            if allow_in_cfg_test and is_strictly_test_only(abs_start):
+                continue
+            open_p = brace_pos + bm.end() - 1
+            close_p = find_matching_paren(masked, open_p)
+            if close_p <= open_p:
+                continue
+
+            # Do not flag streams that drain/collect all results immediately
+            if _PG007_DRAIN_CHAIN_RE.match(masked, close_p + 1):
+                continue
+
+            arg_str = masked[open_p + 1 : close_p].strip()
+            is_large_or_const = _is_large_or_const_buffer_arg(arg_str)
+
+            # Inspect the stream pipeline leading up to `.buffered(...)`
+            pipe_lookback_start = max(brace_pos, abs_start - 2500)
+            pipe_slice = masked[pipe_lookback_start:abs_start]
+            has_io_stream = bool(_PG007_IO_STREAM_RE.search(pipe_slice))
+            if not (is_large_or_const or has_io_stream):
+                continue
+
+            # Capture optional `let [mut] <stream_var> = ...` binding for the stream
+            bound_var: str | None = None
+            let_matches = list(_PG007_LET_BINDING_RE.finditer(pipe_slice))
+            if let_matches:
+                # Use the last `let` binding whose statement has no top-level `;` before `.buffered(`
+                for lm in reversed(let_matches):
+                    between_let = pipe_slice[lm.end() :]
+                    # Ignore `;` inside closures/blocks by tracking brace depth
+                    b_depth = 0
+                    has_top_semi = False
+                    for ch in between_let:
+                        if ch == "{":
+                            b_depth += 1
+                        elif ch == "}":
+                            b_depth = max(0, b_depth - 1)
+                        elif ch == ";" and b_depth == 0:
+                            has_top_semi = True
+                            break
+                    if not has_top_semi:
+                        bound_var = lm.group(1)
+                        break
+
+            buf_line, buf_col = offset_to_line_col(source, abs_start)
+            if buf_line in seen_lines:
+                continue
+
+            # Search forward inside the function body for a short-circuiting `while let Some(...) = ...next().await`
+            tail = masked[close_p + 1 : body_end]
+            for wm in _PG007_WHILE_SOME_RE.finditer(tail):
+                w_abs = close_p + 1 + wm.start()
+                w_line, _ = offset_to_line_col(source, w_abs)
+                if w_line - buf_line > 30:
+                    break
+                some_open_p = close_p + 1 + wm.end() - 1
+                some_close_p = find_matching_paren(masked, some_open_p)
+                if some_close_p <= some_open_p:
+                    continue
+                nm = _PG007_NEXT_AWAIT_BRACE_RE.match(masked, some_close_p + 1)
+                if not nm:
+                    continue
+                if bound_var and not re.search(rf"\b{re.escape(bound_var)}\b", nm.group("rhs")):
+                    continue
+                loop_brace = nm.end() - 1
+                loop_end = find_matching_brace(masked, loop_brace)
+                if _loop_has_conditional_short_circuit(masked, loop_brace, loop_end):
+                    seen_lines.add(buf_line)
+                    op_name = bm.group("op")
+                    out.append(
+                        Finding(
+                            rule_id=RULE_SPECULATIVE_BUFFERED_FIRST_MATCH,
+                            severity="warning",
+                            file=rel_path,
+                            line=buf_line,
+                            column=buf_col,
+                            message=(
+                                f"Speculative `.{op_name}({arg_str})` stream short-circuits on "
+                                f"first match in `while let Some(...)` at line {w_line} "
+                                "(spawns unneeded speculative I/O probes; use small waves or sequential probing)"
+                            ),
+                            snippet=_snippet(buf_line),
+                            in_cfg_test=False,
+                        )
+                    )
+                    break
 
     return out
 
@@ -1015,10 +1461,11 @@ def scan_rust_source(
             return lines[line_no - 1].strip()
         return ""
 
-    # 1. Trojan Source bidi check on RAW source (including comments and tests).
-    for idx, ch in enumerate(source):
-        cp = ord(ch)
-        if cp in BIDI_CODEPOINTS:
+    # 1. Trojan Source bidi check on RAW source (C-level ASCII fast-path + compiled regex).
+    if not source.isascii():
+        for bm in _BIDI_RE.finditer(source):
+            idx = bm.start()
+            cp = ord(bm.group(0))
             line, col = offset_to_line_col(source, idx)
             findings.append(
                 Finding(
@@ -1051,117 +1498,149 @@ def scan_rust_source(
         # Strictly test-only iff `And(*stack, Not(test))` is UNSAT
         return not prod_cache[stack]
 
-    # Collect off-executor closure spans (spawn_blocking, block_in_place, std::thread::*, wrappers).
-    off_executor_spans = _collect_off_executor_spans(masked)
-
-    all_blocking_patterns = list(_BLOCKING_PATTERNS) + _collect_imported_blocking_patterns(masked)
-
     # 2. Blocking calls inside `async fn` and `async [move] { ... }` blocks
     async_scopes: list[tuple[str, int, int, int]] = []
-    for m in _ASYNC_FN_RE.finditer(masked):
-        fn_name = m.group(1)
-        brace_pos = find_fn_body_brace(masked, m.end())
-        if brace_pos == -1:
-            continue
-        body_end = find_matching_brace(masked, brace_pos)
-        async_scopes.append((f"async fn {fn_name}", m.start(), brace_pos, body_end))
+    if "async" in masked:
+        for m in _ASYNC_FN_RE.finditer(masked):
+            fn_name = m.group(1)
+            brace_pos = find_fn_body_brace(masked, m.end())
+            if brace_pos == -1:
+                continue
+            body_end = find_matching_brace(masked, brace_pos)
+            async_scopes.append((f"async fn {fn_name}", m.start(), brace_pos, body_end))
 
-    for m in _ASYNC_BLOCK_RE.finditer(masked):
-        brace_pos = m.end() - 1
-        body_end = find_matching_brace(masked, brace_pos)
-        async_scopes.append(("async block", m.start(), brace_pos, body_end))
+        for m in _ASYNC_BLOCK_RE.finditer(masked):
+            brace_pos = m.end() - 1
+            body_end = find_matching_brace(masked, brace_pos)
+            async_scopes.append(("async block", m.start(), brace_pos, body_end))
 
-    seen_blocking_offsets: set[tuple[int, str]] = set()
-    for scope_label, decl_start, brace_pos, body_end in async_scopes:
-        fn_in_test = _is_strictly_test_only(decl_start)
-        if fn_in_test and config.hygiene.allow_in_cfg_test:
-            continue
-        nested_sync_spans = _collect_nested_sync_fn_spans(masked, brace_pos + 1, body_end)
-        body = masked[brace_pos : body_end + 1]
-        for label, pat in all_blocking_patterns:
-            for bm in pat.finditer(body):
-                abs_off = brace_pos + bm.start()
-                abs_end = brace_pos + bm.end()
-                if (abs_off, label) in seen_blocking_offsets:
+    if async_scopes:
+        off_executor_spans = _collect_off_executor_spans(masked)
+        imported_blocking = (
+            _collect_imported_blocking_patterns(masked)
+            if (
+                "std::fs" in masked
+                or "std::thread" in masked
+                or "std::process" in masked
+                or "std::net" in masked
+                or "std::{" in masked
+            )
+            else []
+        )
+        active_static_blocking = [
+            (lbl, pat)
+            for lbl, pat in _BLOCKING_PATTERNS
+            if (
+                (lbl.startswith("std::fs") and "std::fs" in masked)
+                or (lbl == "std::thread::sleep" and "sleep" in masked)
+                or (lbl == "std::process::Command" and "Command" in masked)
+                or (lbl == "std::net::TcpStream::connect" and "TcpStream" in masked)
+                or (lbl == "Path::canonicalize" and "canonicalize" in masked)
+                or (lbl == "Path::exists" and ".exists" in masked)
+                or (lbl == "Path::try_exists" and "try_exists" in masked)
+                or (lbl == "Path::symlink_metadata" and "symlink_metadata" in masked)
+                or (lbl.startswith("tempfile::") and "tempfile::" in masked)
+                or (lbl.startswith("fs_err") and "fs_err::" in masked)
+                or (lbl == "walkdir::WalkDir" and "walkdir::" in masked)
+                or (lbl == "ignore::WalkBuilder" and "ignore::" in masked)
+                or (lbl == "reqwest::blocking" and "reqwest::" in masked)
+                or (lbl == "rusqlite::Connection::open" and "rusqlite::" in masked)
+            )
+        ]
+        all_blocking_patterns = active_static_blocking + imported_blocking
+
+        seen_blocking_offsets: set[tuple[int, str]] = set()
+        for scope_label, decl_start, brace_pos, body_end in async_scopes:
+            fn_in_test = _is_strictly_test_only(decl_start)
+            if fn_in_test and config.hygiene.allow_in_cfg_test:
+                continue
+            nested_sync_spans = _collect_nested_sync_fn_spans(masked, brace_pos + 1, body_end)
+            body = masked[brace_pos : body_end + 1]
+            for label, pat in all_blocking_patterns:
+                for bm in pat.finditer(body):
+                    abs_off = brace_pos + bm.start()
+                    abs_end = brace_pos + bm.end()
+                    if (abs_off, label) in seen_blocking_offsets:
+                        continue
+                    if _in_any_span(abs_off, off_executor_spans):
+                        continue
+                    if _in_any_span(abs_off, nested_sync_spans):
+                        continue
+                    if _is_strictly_test_only(abs_off) and config.hygiene.allow_in_cfg_test:
+                        continue
+                    # Post-match guard for blocking Path methods: reject async `.await` methods
+                    if label.startswith("Path::") and _AWAIT_SUFFIX_RE.match(masked, abs_end):
+                        continue
+                    # Precision guard for OpenOptions::new(): skip if converted to tokio::fs::OpenOptions
+                    if "OpenOptions" in label and _is_tokio_converted_open_options(masked, abs_off, body_end):
+                        continue
+                    # Allowlist non-blocking pseudo-device opens: File::open("/dev/null" | "NUL")
+                    if "File" in label and _is_dev_null_file_open(source, bm.group(0), abs_end - 1):
+                        continue
+                    seen_blocking_offsets.add((abs_off, label))
+                    line, col = offset_to_line_col(source, abs_off)
+                    findings.append(
+                        Finding(
+                            rule_id=RULE_ASYNC_BLOCKING,
+                            severity="error",
+                            file=rel_path,
+                            line=line,
+                            column=col,
+                            message=(
+                                f"Blocking call `{label}` inside `{scope_label}` "
+                                "(offload via spawn_blocking or use async equivalent)"
+                            ),
+                            snippet=_snippet(line),
+                            in_cfg_test=fn_in_test,
+                        )
+                    )
+
+    # 3. Unix-only Tokio/std APIs under enclosing #[cfg(...)] / #![cfg(...)] stacks satisfiable on Windows
+    if cfg_spans and ("unix" in masked or "Unix" in masked):
+        seen_unix_offsets: set[tuple[int, str]] = set()
+        for label, pat in _UNIX_ONLY_PATTERNS:
+            for um in pat.finditer(masked):
+                abs_off = um.start()
+                if (abs_off, label) in seen_unix_offsets:
                     continue
-                if _in_any_span(abs_off, off_executor_spans):
+                stack = _enclosing_cfg_stack(abs_off, cfg_spans)
+                if not stack:
                     continue
-                if _in_any_span(abs_off, nested_sync_spans):
+                in_test = _is_strictly_test_only(abs_off)
+                if in_test and config.hygiene.allow_in_cfg_test:
                     continue
-                if _is_strictly_test_only(abs_off) and config.hygiene.allow_in_cfg_test:
+                if stack not in win_cache:
+                    win_cache[stack] = check_windows_reachable(stack, force_heuristic=force_heuristic_cfg)
+                win_res = win_cache[stack]
+                if not win_res.satisfiable:
                     continue
-                # Post-match guard for blocking Path methods: reject async `.await` methods
-                if label.startswith("Path::") and _AWAIT_SUFFIX_RE.match(masked, abs_end):
-                    continue
-                # Precision guard for OpenOptions::new(): skip if converted to tokio::fs::OpenOptions
-                if "OpenOptions" in label and _is_tokio_converted_open_options(masked, abs_off, body_end):
-                    continue
-                # Allowlist non-blocking pseudo-device opens: File::open("/dev/null" | "NUL")
-                if "File" in label and _is_dev_null_file_open(source, bm.group(0), abs_end - 1):
-                    continue
-                seen_blocking_offsets.add((abs_off, label))
+                seen_unix_offsets.add((abs_off, label))
                 line, col = offset_to_line_col(source, abs_off)
+                witness_str = ""
+                if win_res.witness:
+                    w_os = win_res.witness.get("target_os", "windows")
+                    witness_str = f" ({win_res.solver} witness: target_os={w_os!r})"
                 findings.append(
                     Finding(
-                        rule_id=RULE_ASYNC_BLOCKING,
+                        rule_id=RULE_WINDOWS_UNIX_TOKIO,
                         severity="error",
                         file=rel_path,
                         line=line,
                         column=col,
                         message=(
-                            f"Blocking call `{label}` inside `{scope_label}` "
-                            "(offload via spawn_blocking or use async equivalent)"
+                            f"Unix-only API `{label}` is reachable on Windows under "
+                            f"`#[cfg({', '.join(stack)})]`{witness_str}"
                         ),
                         snippet=_snippet(line),
-                        in_cfg_test=fn_in_test,
+                        in_cfg_test=in_test,
                     )
                 )
-
-    # 3. Unix-only Tokio/std APIs under enclosing #[cfg(...)] / #![cfg(...)] stacks satisfiable on Windows
-    seen_unix_offsets: set[tuple[int, str]] = set()
-    for label, pat in _UNIX_ONLY_PATTERNS:
-        for um in pat.finditer(masked):
-            abs_off = um.start()
-            if (abs_off, label) in seen_unix_offsets:
-                continue
-            stack = _enclosing_cfg_stack(abs_off, cfg_spans)
-            if not stack:
-                continue
-            in_test = _is_strictly_test_only(abs_off)
-            if in_test and config.hygiene.allow_in_cfg_test:
-                continue
-            if stack not in win_cache:
-                win_cache[stack] = check_windows_reachable(stack, force_heuristic=force_heuristic_cfg)
-            win_res = win_cache[stack]
-            if not win_res.satisfiable:
-                continue
-            seen_unix_offsets.add((abs_off, label))
-            line, col = offset_to_line_col(source, abs_off)
-            witness_str = ""
-            if win_res.witness:
-                w_os = win_res.witness.get("target_os", "windows")
-                witness_str = f" ({win_res.solver} witness: target_os={w_os!r})"
-            findings.append(
-                Finding(
-                    rule_id=RULE_WINDOWS_UNIX_TOKIO,
-                    severity="error",
-                    file=rel_path,
-                    line=line,
-                    column=col,
-                    message=(
-                        f"Unix-only API `{label}` is reachable on Windows under "
-                        f"`#[cfg({', '.join(stack)})]`{witness_str}"
-                    ),
-                    snippet=_snippet(line),
-                    in_cfg_test=in_test,
-                )
-            )
 
     # 4. Configured disallowed startup spawns (from perfgate.toml / --preset)
     disallowed = config.hygiene.disallowed_startup_spawns
     startup_globs = config.hygiene.startup_path_globs
     in_startup_scope = (not startup_globs) or matches_any_glob(rel_path, startup_globs)
-    if disallowed and in_startup_scope:
+    if disallowed and in_startup_scope and "Command::new" in masked:
         escaped = "|".join(re.escape(cmd) for cmd in disallowed)
         spawn_re = re.compile(rf'\bCommand::new\s*\(\s*"({escaped})"\s*\)')
         for sm in spawn_re.finditer(source):
@@ -1188,7 +1667,7 @@ def scan_rust_source(
                 )
             )
 
-    # 5. PG006: Intra-function TOCTOU stat-then-open double-scan
+    # 5. PG006: Intra-function TOCTOU stat-then-open double-scan & metadata double-stat
     findings.extend(
         _scan_pg006_double_scans(
             source,
@@ -1200,8 +1679,25 @@ def scan_rust_source(
         )
     )
 
+    # 6. PG007: Speculative .buffered()/.buffer_unordered() with short-circuiting first-match loop
+    findings.extend(
+        _scan_pg007_speculative_buffered(
+            source,
+            masked,
+            rel_path,
+            lines,
+            _is_strictly_test_only,
+            config.hygiene.allow_in_cfg_test,
+        )
+    )
+
     findings.sort(key=lambda f: (f.line, f.column, f.rule_id))
     return findings
+
+
+def _norm_path(p: Path) -> Path:
+    """Normalize a path lexically without triggering a `realpath` syscall."""
+    return Path(os.path.normpath(str(p)))
 
 
 def _collect_cfg_test_mod_paths(
@@ -1224,7 +1720,7 @@ def _collect_cfg_test_mod_paths(
             src = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if "mod " not in src or "test" not in src:
+        if "cfg" not in src or "mod " not in src or "test" not in src:
             continue
         masked = mask_rust_comments_and_strings(src)
         explicit_test_spans, cfg_spans = _collect_attribute_scopes(src, masked)
@@ -1238,9 +1734,9 @@ def _collect_cfg_test_mod_paths(
                     is_test = not res.satisfiable
             if is_test:
                 ident = m.group(1)
-                parent = fp.parent
-                skip_files.add((parent / f"{ident}.rs").resolve())
-                skip_dirs.add((parent / ident).resolve())
+                parent = _norm_path(fp.parent)
+                skip_files.add(_norm_path(parent / f"{ident}.rs"))
+                skip_dirs.add(_norm_path(parent / ident))
 
     return skip_files, skip_dirs
 
@@ -1248,11 +1744,11 @@ def _collect_cfg_test_mod_paths(
 def _is_under_cfg_test_mod(fp: Path, skip_files: set[Path], skip_dirs: set[Path]) -> bool:
     if not skip_files and not skip_dirs:
         return False
-    resolved = fp.resolve()
-    if resolved in skip_files:
+    norm = _norm_path(fp)
+    if norm in skip_files:
         return True
     if skip_dirs:
-        for parent in resolved.parents:
+        for parent in norm.parents:
             if parent in skip_dirs:
                 return True
     return False
@@ -1360,7 +1856,7 @@ def run_hygiene(
             parent_candidates: list[Path] = []
             for rel_file in added_lines:
                 if rel_file.endswith(".rs"):
-                    fp = (git_top / rel_file).resolve()
+                    fp = _norm_path(git_top / rel_file)
                     for anc in (fp.parent, fp.parent.parent):
                         for name in ("lib.rs", "main.rs", "mod.rs"):
                             cand = anc / name
@@ -1375,7 +1871,7 @@ def run_hygiene(
         for rel_file, changed_line_set in sorted(added_lines.items()):
             if not rel_file.endswith(".rs"):
                 continue
-            full_path = (git_top / rel_file).resolve()
+            full_path = _norm_path(git_top / rel_file)
             if not full_path.is_file():
                 continue
             if target_path.is_dir():

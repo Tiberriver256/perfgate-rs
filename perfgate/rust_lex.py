@@ -6,6 +6,28 @@ import re
 
 _GLOB_CACHE: dict[str, re.Pattern[str]] = {}
 
+_NON_NL_RE = re.compile(r"[^\n]+")
+_BLOCK_COMMENT_TOKEN_RE = re.compile(r"/\*|\*/")
+_LEX_TOKEN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r"|(?<![A-Za-z0-9_])(?:b|c)?r(#*)\""
+    r"|(?:(?<![A-Za-z0-9_])[bc])?\"(?:\\[\s\S]|[^\"\\])*\""
+    r"|'(?:\\(?:u\{[0-9A-Fa-f_]{1,6}\}|x[0-9A-Fa-f]{2}|[^\n])|[^'\\\n])'"
+)
+
+_DELIM_RE_MAP: dict[tuple[str, str], re.Pattern[str]] = {
+    ("{", "}"): re.compile(r"[{}]"),
+    ("(", ")"): re.compile(r"[()]"),
+    ("[", "]"): re.compile(r"[\[\]]"),
+}
+
+
+def _mask_preserving_newlines(chunk: str) -> str:
+    if "\n" not in chunk:
+        return " " * len(chunk)
+    return _NON_NL_RE.sub(lambda m: " " * (m.end() - m.start()), chunk)
+
 
 def mask_rust_comments_and_strings(source: str) -> str:
     """Replace comments and string/raw-string/char literal contents with spaces.
@@ -14,137 +36,56 @@ def mask_rust_comments_and_strings(source: str) -> str:
     offsets match the original source 1-to-1.
     """
     n = len(source)
-    out = list(source)
-    i = 0
-    while i < n:
-        ch = source[i]
-        # Line comment: // ...
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            out[i] = " "
-            out[i + 1] = " "
-            i += 2
-            while i < n and source[i] != "\n":
-                out[i] = " "
-                i += 1
-            continue
-        # Block comment (supports Rust nesting): /* ... */
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+    out: list[str] = []
+    pos = 0
+
+    while pos < n:
+        m = _LEX_TOKEN_RE.search(source, pos)
+        if m is None:
+            if pos == 0:
+                return source
+            out.append(source[pos:])
+            break
+
+        start = m.start()
+        end = m.end()
+        tok = m.group(0)
+
+        if start > pos:
+            out.append(source[pos:start])
+
+        if tok == "/*":
+            # Nested Rust block comment
             depth = 1
-            out[i] = " "
-            out[i + 1] = " "
-            i += 2
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    out[i] = " "
-                    out[i + 1] = " "
-                    i += 2
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    out[i] = " "
-                    out[i + 1] = " "
-                    i += 2
-                else:
-                    if source[i] != "\n":
-                        out[i] = " "
-                    i += 1
-            continue
-        # Raw string: r"...", r#"..."#, br"...", br#"..."#, cr"..."
-        if ch in ("r", "b", "c"):
-            j = i
-            if ch in ("b", "c") and j + 1 < n and source[j + 1] == "r":
-                j += 1
-            if source[j] == "r":
-                prev_ok = i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
-                if prev_ok:
-                    k = j + 1
-                    hashes = 0
-                    while k < n and source[k] == "#":
-                        hashes += 1
-                        k += 1
-                    if k < n and source[k] == '"':
-                        for p in range(i, k + 1):
-                            if out[p] != "\n":
-                                out[p] = " "
-                        i = k + 1
-                        while i < n:
-                            if source[i] == '"':
-                                match_hashes = True
-                                for h in range(hashes):
-                                    if i + 1 + h >= n or source[i + 1 + h] != "#":
-                                        match_hashes = False
-                                        break
-                                if match_hashes:
-                                    for p in range(i, i + 1 + hashes):
-                                        if out[p] != "\n":
-                                            out[p] = " "
-                                    i += 1 + hashes
-                                    break
-                            if out[i] != "\n":
-                                out[i] = " "
-                            i += 1
-                        continue
-            # Byte/C string literal: b"..." or c"..."
-            if ch in ("b", "c") and i + 1 < n and source[i + 1] == '"':
-                prev_ok = i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
-                if prev_ok:
-                    out[i] = " "
-                    out[i + 1] = " "
-                    i += 2
-                    while i < n:
-                        if source[i] == "\\" and i + 1 < n:
-                            if out[i] != "\n":
-                                out[i] = " "
-                            if out[i + 1] != "\n":
-                                out[i + 1] = " "
-                            i += 2
-                            continue
-                        if source[i] == '"':
-                            out[i] = " "
-                            i += 1
-                            break
-                        if out[i] != "\n":
-                            out[i] = " "
-                        i += 1
-                    continue
-        # Normal string literal: "..."
-        if ch == '"':
-            out[i] = " "
-            i += 1
-            while i < n:
-                if source[i] == "\\" and i + 1 < n:
-                    if out[i] != "\n":
-                        out[i] = " "
-                    if out[i + 1] != "\n":
-                        out[i + 1] = " "
-                    i += 2
-                    continue
-                if source[i] == '"':
-                    out[i] = " "
-                    i += 1
+            scan = end
+            while scan < n and depth > 0:
+                bm = _BLOCK_COMMENT_TOKEN_RE.search(source, scan)
+                if bm is None:
+                    scan = n
                     break
-                if out[i] != "\n":
-                    out[i] = " "
-                i += 1
+                if bm.group(0) == "/*":
+                    depth += 1
+                else:
+                    depth -= 1
+                scan = bm.end()
+            out.append(_mask_preserving_newlines(source[start:scan]))
+            pos = scan
             continue
-        # Character literal (distinguish from lifetime 'a): 'x' or '\n' or '\u{...}'
-        if ch == "'" and i + 1 < n:
-            if source[i + 1] == "\\":
-                k = i + 2
-                while k < n and source[k] not in ("'", "\n") and (k - i) <= 12:
-                    k += 1
-                if k < n and source[k] == "'":
-                    for p in range(i, k + 1):
-                        out[p] = " "
-                    i = k + 1
-                    continue
-            elif i + 2 < n and source[i + 2] == "'" and source[i + 1] != "\n":
-                out[i] = " "
-                out[i + 1] = " "
-                out[i + 2] = " "
-                i += 3
-                continue
-        i += 1
+
+        hashes = m.group(1)
+        if hashes is not None:
+            # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            closer = '"' + hashes
+            close_idx = source.find(closer, end)
+            scan = (close_idx + len(closer)) if close_idx != -1 else n
+            out.append(_mask_preserving_newlines(source[start:scan]))
+            pos = scan
+            continue
+
+        # Line comment, normal/byte/c string literal, or char literal
+        out.append(_mask_preserving_newlines(tok))
+        pos = end
+
     return "".join(out)
 
 
@@ -156,6 +97,18 @@ def offset_to_line_col(source: str, offset: int) -> tuple[int, int]:
 
 
 def find_matching_delim(masked: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    rx = _DELIM_RE_MAP.get((open_ch, close_ch))
+    if rx is not None:
+        depth = 0
+        for m in rx.finditer(masked, open_idx):
+            if m.group(0) == open_ch:
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    return m.start()
+        return len(masked) - 1
+
     depth = 0
     n = len(masked)
     for i in range(open_idx, n):

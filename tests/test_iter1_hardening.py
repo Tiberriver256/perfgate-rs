@@ -196,8 +196,10 @@ pub fn fp_guard_intervening_mutation(path: &std::path::Path) -> std::io::Result<
     std::fs::read_to_string(path)
 }
 
-pub fn fp_guard_metadata_receiver(path: &std::path::Path) -> std::io::Result<String> {
-    let meta = std::fs::metadata(path)?;
+pub fn fp_guard_metadata_receiver(
+    meta: &std::fs::Metadata,
+    path: &std::path::Path,
+) -> std::io::Result<String> {
     if meta.is_file() {
         return std::fs::read_to_string(path);
     }
