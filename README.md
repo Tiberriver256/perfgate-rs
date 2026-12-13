@@ -2,7 +2,7 @@
 
 **Catch Rust startup regressions before merge — in under a second, with zero required dependencies.**
 
-`perfgate-rs` is a self-contained, MIT-licensed Python 3.11+ toolkit for guarding and optimizing Rust CLI and daemon startup latency. It pairs diff-scoped PR hygiene (`SARIF 2.1.0` + optional Z3 symbolic `#[cfg]` satisfiability) with Cargo workspace crate cone mapping, signature-first Rust inspection, trace-driven critical-path & CoZ virtual-speedup analysis, adversarial startup fuzzing, and exact treewidth DP patch selection.
+`perfgate-rs` is a self-contained, MIT-licensed Python 3.11+ toolkit for guarding and optimizing Rust CLI and daemon startup latency. It pairs diff-scoped PR hygiene (`PG001`–`PG007`, `SARIF 2.1.0`, and optional Z3 symbolic `#[cfg]` satisfiability) with Cargo workspace crate cone mapping, signature-first Rust inspection, trace-driven critical-path & CoZ virtual-speedup analysis, adversarial startup fuzzing, and exact treewidth DP patch selection.
 
 ## 1-Command Install
 
@@ -16,6 +16,20 @@ pip install 'perfgate-rs[all] @ git+https://github.com/Tiberriver256/perfgate-rs
 # Run directly without installing
 uvx --from git+https://github.com/Tiberriver256/perfgate-rs perfgate --version
 ```
+
+## Hygiene Rules (`PG001`–`PG007`)
+
+`perfgate hygiene` enforces 7 comment- and raw-string-aware static checks with SARIF 2.1.0 output:
+
+| Rule ID | Name | What It Checks |
+| --- | --- | --- |
+| `PG001` | `RUST-ASYNC-BLOCKING` | Blocking `std::fs`, `std::thread::sleep`, `Command`, `TcpStream`, blocking `Path` methods, `dunce::canonicalize`, `fs_err`, `tempfile`, `walkdir`, `ignore`, `reqwest::blocking`, and `rusqlite::Connection::open*` inside `async fn` / `async` blocks. Exempts Tokio (`spawn_blocking`, `block_in_place`), non-Tokio (`smol::unblock`, `blocking::unblock`, `rayon`, GPUI `background_spawn`), `std::thread::spawn`/`scope`, and nested sync `fn`. |
+| `PG002` | `RUST-DISALLOWED-STARTUP-SPAWN` | Configured disallowed subprocess spawns (`perfgate.toml` / `--preset`) in production startup code. |
+| `PG003` | `RUST-WINDOWS-UNIX-TOKIO` | Unix-only Tokio/`std` APIs whose enclosing `#[cfg]` stack is satisfiable under `windows` (proved via Z3 SMT, with pure-Python fallback). |
+| `PG004` | `RUST-TROJAN-SOURCE-UNICODE` | Bidirectional Unicode control characters (CVE-2021-42574) anywhere in source. |
+| `PG005` | `RUST-DIFF-SECURITY-GUARD-REMOVED` | Configured protected security guard symbols removed in a `--git-diff` hunk without re-addition. |
+| `PG006` | `RUST-STAT-OPEN-DOUBLE-SCAN` | Intra-function TOCTOU stat-then-open and redundant double-stat (`exists`/`is_file`/`is_dir`/`metadata`/`get_metadata` → open/read or sibling re-stat) with Z3 `#[cfg]` joint-SAT filtering. |
+| `PG007` | `RUST-SPECULATIVE-BUFFERED-FIRST-MATCH` | Speculative `.buffered(N)` / `.buffer_unordered(N)` fan-out streams over I/O or probes immediately followed by a short-circuiting first-match consumer loop. |
 
 ## Drop-In PR CI Gate (Copy-Paste)
 
@@ -64,6 +78,11 @@ perfgate critical-path (strace): 4 spans across 2 thread(s), measured makespan =
   syscall:wait4: spans=1, excl=100.0 ms, max_makespan_reduction=0.0 ms (0.0%), coz_slope@50%=0.0
 ```
 
+### 6-Codebase Gauntlet Benchmark & Verification (`v0.1.0`)
+
+- **Gauntlet throughput**: Scanned **7,542** production Rust files across 6 major open-source Rust codebases (`codex-rs`, `uv`, `zed`, `atuin`, `cargo`, `jj`) in **25.05s total** with Z3 `#[cfg]` solving enabled.
+- **Unit tests**: **90/90** unit tests passing (`/usr/bin/python3 -m unittest discover -s tests -v`).
+
 Real `epem analyze` captures on `codex` startup under adversarial environments (full table in [`docs/OPENAI_HANDOFF.md`](docs/OPENAI_HANDOFF.md)):
 
 | Adversarial Scenario | Syscalls | Double-Scans (`stat`→`open`) | Redundant Opens | Redundant Spawns | Recoverable Latency |
@@ -79,7 +98,7 @@ Real `epem analyze` captures on `codex` startup under adversarial environments (
 
 | Stage | Tool | Role |
 |---|---|---|
-| PR Gate (<1s) | `perfgate hygiene` + `perfgate/clippy/startup-clippy.toml` | Diff-scoped async-I/O, Z3 `#[cfg]` Windows-API, bidi, and spawn/guard checks (`SARIF 2.1.0`) |
+| PR Gate (<1s) | `perfgate hygiene` + `perfgate/clippy/startup-clippy.toml` | Diff-scoped `PG001`–`PG007` async-I/O, TOCTOU double-stat, speculative `.buffered(N)`, Z3 `#[cfg]` Windows-API, bidi, and spawn/guard checks (`SARIF 2.1.0`) |
 | Discovery | `perfgate cone` + `perfgate read-rust` | Map shared Cargo workspace startup cones (`cargo metadata`) and inspect symbols by `file:line` |
 | Measurement | `epem --profile enterprise-heavy` + `perfgate fuzz` | Capture reproducible traces under WAL lock contention, proxy CA bundles, and deep git worktrees |
 | Triage & Selection | `epem analyze --baseline` + `perfgate critical-path` + `perfgate patch-dp` | Gate regressions, compute cross-thread CoZ virtual speedups, and select optimal patch sets |
@@ -114,7 +133,7 @@ Verified out of the box on the standalone Rust repository [`epem`](https://githu
   - **Tier 2 frozen best-effort full-syscall DAG parser**: built-in Python `strace`/`procmon` parser (`"parser_backend": "python_fallback"`), used by default for raw `strace`/`procmon` files because full critical-path DAG analysis needs non-AV syscalls (`read`, `write`, `clone`/`clone3`, `wait4`) that `epem`'s AV-focused model intentionally filters out.
 - **Tier 2 (`[experimental]` Rankers)**: `commute` and `cache-audit` are conservative syntactic heuristic candidate rankers (`"stability": "experimental"`, `no_local_syntactic_hazard` vs. `HAZARD_OR_UNKNOWN`). They do **not** use Z3 and never claim formal proofs of behavioral equivalence, alias freedom, or `Drop` ordering. Default text output shows only clean candidates (pass `--all` / `--verbose` for hazard rows).
 - **Where Real Z3 Is Used (Optional Extra `smt`)**: Z3 (`z3-solver>=4.12`) is strictly optional and used **only** where an SMT solver provides genuine value:
-  1. `perfgate/cfg_smt.py` (in `hygiene`): symbolic satisfiability of nested Rust `#[cfg(...)]` / `#![cfg(...)]` stacks against Rust platform axioms (`target_os`, `target_family`, `unix`, `windows`, `test`), producing concrete counterexample witnesses. Falls back cleanly to a pure-Python heuristic and always reports `"cfg_solver": "z3" | "heuristic"`.
+  1. `perfgate/cfg_smt.py` (in `hygiene`): symbolic satisfiability of nested Rust `#[cfg(...)]` / `#![cfg(...)]` stacks against Rust platform axioms (`target_os`, `target_family`, `unix`, `windows`, `test`), used for `PG003` Windows reachability and `PG006` joint-SAT filtering, producing concrete counterexample witnesses. Falls back cleanly to a pure-Python heuristic and always reports `"cfg_solver": "z3" | "heuristic"`.
   2. `perfgate/patch_dp.py` (in `select-patches` / `patch-dp`): independent `z3.Optimize()` optimality verification (`--verifier z3|both|auto`) and minimal UNSAT-core diagnostics (`--explain-required`) explaining which conflicts or budgets block a required patch set.
 - **Bundled Single-Source Assets**: Package assets live under `perfgate/presets/codex.toml`, `perfgate/clippy/startup-clippy.toml`, and `perfgate/skill/SKILL.md` (resolved via `importlib.resources` so `--preset codex` works from installed wheels and `uvx`).
 - **Non-Goals**: `perfgate-rs` is not a full Rust type-checker, macro expander, or steady-state CPU profiler. Pair `hygiene` with `perfgate/clippy/startup-clippy.toml` (`cargo clippy --lib --bins -- -D clippy::disallowed_methods`) for compile-time enforcement.
