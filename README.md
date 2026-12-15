@@ -1,8 +1,8 @@
 # perfgate-rs
 
-**Catch Rust startup regressions before merge — in under a second, with zero required dependencies.**
+**Catch Rust startup regressions before merge, in under a second, with zero required dependencies.**
 
-`perfgate-rs` is a self-contained, MIT-licensed Python 3.11+ toolkit for guarding and optimizing Rust CLI and daemon startup latency. It pairs diff-scoped PR hygiene (`PG001`–`PG007`, `SARIF 2.1.0`, and optional Z3 symbolic `#[cfg]` satisfiability) with Cargo workspace crate cone mapping, signature-first Rust inspection, trace-driven critical-path & CoZ virtual-speedup analysis, adversarial startup fuzzing, and exact treewidth DP patch selection.
+`perfgate-rs` is a self-contained, MIT-licensed Python 3.11+ toolkit for guarding and optimizing Rust CLI and daemon startup latency. It pairs diff-scoped PR hygiene (`PG001`-`PG012`, `SARIF 2.1.0`, and optional Z3 symbolic `#[cfg]` satisfiability) with Cargo workspace crate cone mapping, signature-first Rust inspection, trace-driven critical-path & CoZ virtual-speedup analysis, adversarial startup fuzzing, and exact treewidth DP patch selection.
 
 ## 1-Command Install
 
@@ -17,9 +17,9 @@ pip install 'perfgate-rs[all] @ git+https://github.com/Tiberriver256/perfgate-rs
 uvx --from git+https://github.com/Tiberriver256/perfgate-rs perfgate --version
 ```
 
-## Hygiene Rules (`PG001`–`PG007`)
+## Hygiene Rules (`PG001`-`PG012`)
 
-`perfgate hygiene` enforces 7 comment- and raw-string-aware static checks with SARIF 2.1.0 output:
+`perfgate hygiene` enforces 12 comment- and raw-string-aware static checks with SARIF 2.1.0 output:
 
 | Rule ID | Name | What It Checks |
 | --- | --- | --- |
@@ -30,6 +30,11 @@ uvx --from git+https://github.com/Tiberriver256/perfgate-rs perfgate --version
 | `PG005` | `RUST-DIFF-SECURITY-GUARD-REMOVED` | Configured protected security guard symbols removed in a `--git-diff` hunk without re-addition. |
 | `PG006` | `RUST-STAT-OPEN-DOUBLE-SCAN` | Intra-function TOCTOU stat-then-open and redundant double-stat (`exists`/`is_file`/`is_dir`/`metadata`/`get_metadata` → open/read or sibling re-stat) with Z3 `#[cfg]` joint-SAT filtering. |
 | `PG007` | `RUST-SPECULATIVE-BUFFERED-FIRST-MATCH` | Speculative `.buffered(N)` / `.buffer_unordered(N)` fan-out streams over I/O or probes immediately followed by a short-circuiting first-match consumer loop. |
+| `PG008` | `RUST-UNBUFFERED-FILE-IO` | Raw unbuffered `File` / `NamedTempFile` passed directly to streaming codecs (`serde_json`, `serde_yaml`, `bincode`, `ciborium`, `rmp_serde`, `ron`), written in a loop, or read byte-by-byte / in tiny chunks in a loop without `BufWriter` / `BufReader`. |
+| `PG009` | `RUST-STD-LOCK-ACROSS-AWAIT` | Synchronous lock guard (`std::sync` / `parking_lot` `Mutex`/`RwLock` or `stdout().lock()`) held across an `.await` point with path-aware drop tracking. |
+| `PG010` | `RUST-LOOP-INVARIANT-EXPENSIVE-INIT` | Compiling constant `Regex`/`RegexSet`/`Glob` literals or constructing `reqwest::Client` inside loops or iterator closures without hoisting or `OnceLock`/`LazyLock`. |
+| `PG011` | `RUST-LOOP-FORMAT-PUSH-STRING` | Temporary `String` allocations via `push_str(&format!(...))` or `+= &format!(...)` inside loops instead of `std::fmt::Write` (`write!(buf, ...)`). |
+| `PG012` | `RUST-QUADRATIC-VEC-IN-LOOP` | Quadratic `O(n^2)` Vec/slice `.contains(...)` inside nested loops or `Vec::remove(0)` inside loops. |
 
 ## Drop-In PR CI Gate (Copy-Paste)
 
@@ -81,7 +86,7 @@ perfgate critical-path (strace): 4 spans across 2 thread(s), measured makespan =
 ### 6-Codebase Gauntlet Benchmark & Verification (`v0.1.0`)
 
 - **Gauntlet throughput**: Scanned **7,542** production Rust files across 6 major open-source Rust codebases (`codex-rs`, `uv`, `zed`, `atuin`, `cargo`, `jj`) in **25.05s total** with Z3 `#[cfg]` solving enabled.
-- **Unit tests**: **90/90** unit tests passing (`/usr/bin/python3 -m unittest discover -s tests -v`).
+- **Unit tests**: **108/108** unit tests passing (`python3 -m unittest discover -s tests -v`).
 
 Real `epem analyze` captures on `codex` startup under adversarial environments (full table in [`docs/OPENAI_HANDOFF.md`](docs/OPENAI_HANDOFF.md)):
 
@@ -98,7 +103,7 @@ Real `epem analyze` captures on `codex` startup under adversarial environments (
 
 | Stage | Tool | Role |
 |---|---|---|
-| PR Gate (<1s) | `perfgate hygiene` + `perfgate/clippy/startup-clippy.toml` | Diff-scoped `PG001`–`PG007` async-I/O, TOCTOU double-stat, speculative `.buffered(N)`, Z3 `#[cfg]` Windows-API, bidi, and spawn/guard checks (`SARIF 2.1.0`) |
+| PR Gate (<1s) | `perfgate hygiene` + `perfgate/clippy/startup-clippy.toml` | Diff-scoped `PG001`-`PG012` async-I/O, TOCTOU double-stat, speculative `.buffered(N)`, Z3 `#[cfg]` Windows-API, bidi, and spawn/guard checks (`SARIF 2.1.0`) |
 | Discovery | `perfgate cone` + `perfgate read-rust` | Map shared Cargo workspace startup cones (`cargo metadata`) and inspect symbols by `file:line` |
 | Measurement | `epem --profile enterprise-heavy` + `perfgate fuzz` | Capture reproducible traces under WAL lock contention, proxy CA bundles, and deep git worktrees |
 | Triage & Selection | `epem analyze --baseline` + `perfgate critical-path` + `perfgate patch-dp` | Gate regressions, compute cross-thread CoZ virtual speedups, and select optimal patch sets |
@@ -140,4 +145,4 @@ Verified out of the box on the standalone Rust repository [`epem`](https://githu
 
 ## License
 
-MIT — Copyright (c) 2026 Tiberriver256
+MIT License, Copyright (c) 2026 Tiberriver256

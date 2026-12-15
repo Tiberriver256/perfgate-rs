@@ -217,6 +217,11 @@ def _extract_ts_functions_with_calls(
         if pat_node is None:
             return bound
         ntype = pat_node.type
+        if ntype == "shorthand_field_identifier":
+            tok = _text(pat_node)
+            if tok and tok != "_" and not tok[0].isupper() and tok not in RUST_KEYWORDS:
+                bound.add(tok)
+            return bound
         if ntype == "identifier":
             # Skip path segments or struct field names; only take binding identifiers
             parent = pat_node.parent

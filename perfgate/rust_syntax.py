@@ -43,15 +43,15 @@ INTERIOR_MUT_RE = re.compile(
     r"|\.(?:lock|try_lock|read|write|try_read|try_write|borrow|borrow_mut|fetch_add|fetch_sub|swap|compare_exchange|get_or_init|set)\s*\("
     r"|\.store\s*\(\s*(?!\))"
 )
-CONTROL_FLOW_RE = re.compile(r"\b(?:for|while|loop|if|match|return|break|continue)\b")
+CONTROL_FLOW_RE = re.compile(r"\b(?:for|while|loop|if|else|match|return|break|continue)\b")
 MUT_BORROW_RE = re.compile(r"&\s*mut\b|\bmut\s+[A-Za-z_]")
 UNSAFE_RE = re.compile(r"\bunsafe\b")
 MACRO_CALL_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_:]*!\s*[\(\[\{]")
 AWAIT_RE = re.compile(r"\.await\b")
-DIV_MOD_RE = re.compile(r"(?<![/!])/(?![/=])|(?<!%)%(?!=)")
+DIV_MOD_RE = re.compile(r"(?<![/!])/(?!/)|(?<!%)%")
 
-CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_:]*)\s*\(")
-METHOD_CALL_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_:]*)(?:::<[^>]*>)?\s*\(")
+METHOD_CALL_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)(?:::<[^>]*>)?\s*\(")
 IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 LET_BIND_RE = re.compile(r"^\s*let\s+")
 ASSIGN_LHS_RE = re.compile(
@@ -176,7 +176,7 @@ _FN_DECL_RE = re.compile(
 )
 _ASYNC_BLOCK_RE = re.compile(r"\basync(?:\s+move)?\s*\{")
 _BLOCK_STMT_START_RE = re.compile(r"^\s*(?:if|match|for|while|loop|unsafe|\{)\b|^\s*\{")
-_IMMUT_REF_TYPE_RE = re.compile(r"^&(?:\s*'[A-Za-z_][A-Za-z0-9_]*\s*)?(?!mut\b)")
+_IMMUT_REF_TYPE_RE = re.compile(r"^&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s*)?(?!mut\b)")
 
 
 @dataclass(frozen=True)
@@ -585,9 +585,33 @@ def extract_functions_and_statements(source: str) -> list[tuple[str, list[tuple[
     ]
 
 
+_PRIMITIVE_TYPES: frozenset[str] = frozenset(
+    {
+        "u8", "u16", "u32", "u64", "u128", "usize",
+        "i8", "i16", "i32", "i64", "i128", "isize",
+        "f32", "f64", "bool", "char", "str",
+    }
+)
+
+
 def _extract_let_pattern_writes(pattern: str) -> set[str]:
     """Extract all bound variable names from a `let` pattern (including destructuring)."""
-    pat = re.sub(r":[^=,)}\]]*", "", pattern)
+    # Strip top-level `: Type` annotation only at delimiter depth 0 so struct field
+    # destructuring like `Foo { a: x, b: y }` preserves `x` and `y`.
+    depth = 0
+    pat = pattern
+    for idx, ch in enumerate(pattern):
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if idx + 1 < len(pattern) and pattern[idx + 1] == ":":
+                continue
+            if idx > 0 and pattern[idx - 1] == ":":
+                continue
+            pat = pattern[:idx]
+            break
     pat = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*::", " ", pat)
     pat = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*:", " ", pat)
     writes: set[str] = set()
@@ -633,8 +657,17 @@ def reads_and_writes(stmt: str) -> tuple[set[str], set[str]]:
         if lhs_root not in _RW_SKIP_KEYWORDS:
             writes.add(lhs_root)
 
-    rhs_no_macros = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*!", " ", rhs)
-    reads = {tok for tok in IDENT_RE.findall(rhs_no_macros) if tok not in _RW_SKIP_KEYWORDS}
+    rhs_clean = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*!", " ", rhs)
+    # Strip module/type path prefixes (`std::fs::`), field/method accesses (`.foo`),
+    # and free-function callees (`foo(` or `foo::<T>(`) so they are not treated as moved local vars.
+    rhs_clean = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*::", " ", rhs_clean)
+    rhs_clean = re.sub(r"\.[A-Za-z_][A-Za-z0-9_]*", " ", rhs_clean)
+    rhs_clean = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*(?:::<[^>]*>)?\s*(?=\()", " ", rhs_clean)
+    reads = {
+        tok
+        for tok in IDENT_RE.findall(rhs_clean)
+        if tok not in _RW_SKIP_KEYWORDS and tok not in _PRIMITIVE_TYPES
+    }
     return reads, writes
 
 

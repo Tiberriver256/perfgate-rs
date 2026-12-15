@@ -147,10 +147,17 @@ _TOKEN_RE = re.compile(
 )
 
 _WS_COLLAPSE_RE = re.compile(r"\s+")
+_CFG_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+
+
+def _strip_cfg_comments(expr: str) -> str:
+    if "//" not in expr and "/*" not in expr:
+        return expr
+    return _CFG_COMMENT_RE.sub(" ", expr)
 
 
 def _normalize_cfg_exprs(cfg_exprs: Sequence[str]) -> tuple[str, ...]:
-    return tuple(_WS_COLLAPSE_RE.sub(" ", e.strip()) for e in cfg_exprs)
+    return tuple(_WS_COLLAPSE_RE.sub(" ", _strip_cfg_comments(e).strip()) for e in cfg_exprs)
 
 
 def _tokenize_cfg(expr: str) -> list[tuple[str, str]]:
@@ -172,7 +179,7 @@ def _tokenize_cfg(expr: str) -> list[tuple[str, str]]:
         if kind == "raw_str":
             tokens.append(("str", m.group("raw_body")))
         elif kind == "raw_ident":
-            tokens.append(("ident", m.group("raw_ident_body")))
+            tokens.append(("raw_ident", m.group("raw_ident_body")))
         elif kind == "str":
             val = m.group("str")[1:-1].replace('\\"', '"').replace("\\\\", "\\")
             tokens.append(("str", val))
@@ -204,11 +211,12 @@ class _CfgParser:
         tok = self._peek()
         if tok is None:
             return CfgTrue()
-        if tok[0] == "ident":
+        if tok[0] in ("ident", "raw_ident"):
+            is_raw = tok[0] == "raw_ident"
             ident = tok[1]
             self.pos += 1
             nxt = self._peek()
-            if nxt is not None and nxt[0] == "lparen" and ident in ("all", "any", "not"):
+            if not is_raw and nxt is not None and nxt[0] == "lparen" and ident in ("all", "any", "not"):
                 self.pos += 1  # consume '('
                 args: list[CfgNode] = []
                 while True:
@@ -228,14 +236,30 @@ class _CfgParser:
                 if ident == "all":
                     return CfgAll(tuple(args))
                 return CfgAny(tuple(args))
+            if nxt is not None and nxt[0] == "lparen":
+                # Consume balanced (...) on unknown call-like predicates such as version("1.70")
+                self.pos += 1
+                depth = 1
+                arg_parts: list[str] = []
+                while self._peek() is not None and depth > 0:
+                    t = self._consume()
+                    assert t is not None
+                    if t[0] == "lparen":
+                        depth += 1
+                    elif t[0] == "rparen":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    arg_parts.append(t[1])
+                return CfgAtom(f"{ident}({','.join(arg_parts)})")
             if nxt is not None and nxt[0] == "eq":
                 self.pos += 1  # consume '='
                 val_tok = self._consume()
                 val = val_tok[1] if val_tok is not None else ""
                 return CfgKeyValue(ident, val)
-            if ident == "true":
+            if not is_raw and ident == "true":
                 return CfgTrue()
-            if ident == "false":
+            if not is_raw and ident == "false":
                 return CfgFalse()
             return CfgAtom(ident)
         # Skip unexpected token
@@ -245,7 +269,7 @@ class _CfgParser:
 
 def parse_cfg_expr(expr: str) -> CfgNode:
     """Parse a Rust `cfg(...)` inner predicate expression into a `CfgNode` AST."""
-    tokens = _tokenize_cfg(expr)
+    tokens = _tokenize_cfg(_strip_cfg_comments(expr))
     if not tokens:
         return CfgTrue()
     return _CfgParser(tokens).parse_expr()
@@ -316,12 +340,14 @@ def _solve_with_z3(
     solver.add(v_unix == z3.Or(*unix_os_exprs))
     solver.add(z3.Not(z3.And(v_unix, v_windows)))
 
-    # target_family axioms + mutual exclusion across ALL target_family values
+    # target_family axioms (`windows` and `unix` are mutually exclusive; do NOT
+    # force global mutual exclusion across all families since e.g. Emscripten has both `unix` and `wasm`)
     fam_vars = {val: _var(f"target_family={val}") for val in sorted(family_vals)}
     solver.add(fam_vars["windows"] == v_windows)
     solver.add(fam_vars["unix"] == v_unix)
-    if len(fam_vars) > 1:
-        solver.add(z3.PbLe([(v, 1) for v in fam_vars.values()], 1))
+    for fam_name, fvar in fam_vars.items():
+        if fam_name != "windows":
+            solver.add(z3.Not(z3.And(v_windows, fvar)))
 
     # Sound OS <-> target_vendor / target_env axioms when referenced
     if "apple" in vendor_vals:
@@ -536,17 +562,26 @@ def _eval_heuristic_joint(nodes: Sequence[CfgNode]) -> bool:
     def _collect_top(node: CfgNode) -> bool:
         if isinstance(node, CfgFalse):
             return False
-        if isinstance(node, CfgAtom):
+        if isinstance(node, CfgAny):
+            if not node.children:
+                return False
+        elif isinstance(node, CfgAtom):
             pos_atoms.add(node.name)
             if node.name == "windows":
                 pos_os.add("windows")
         elif isinstance(node, CfgKeyValue):
             if node.key == "target_os":
                 pos_os.add(node.value)
+                if node.value == "windows":
+                    pos_atoms.add("windows")
+                elif node.value in UNIX_TARGET_OS:
+                    pos_atoms.add("unix")
             elif node.key == "target_family":
                 pos_atoms.add(node.value)
         elif isinstance(node, CfgNot):
             ch = node.child
+            if isinstance(ch, CfgTrue):
+                return False
             if isinstance(ch, CfgAtom):
                 neg_atoms.add(ch.name)
             elif isinstance(ch, CfgKeyValue) and ch.key == "target_os":

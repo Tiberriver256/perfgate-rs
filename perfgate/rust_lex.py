@@ -13,7 +13,7 @@ _LEX_TOKEN_RE = re.compile(
     r"|/\*"
     r"|(?<![A-Za-z0-9_])(?:b|c)?r(#*)\""
     r"|(?:(?<![A-Za-z0-9_])[bc])?\"(?:\\[\s\S]|[^\"\\])*\""
-    r"|'(?:\\(?:u\{[0-9A-Fa-f_]{1,6}\}|x[0-9A-Fa-f]{2}|[^\n])|[^'\\\n])'"
+    r"|(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:u\{[0-9A-Fa-f_]{1,6}\}|x[0-9A-Fa-f]{2}|[^\n])|[^'\\\n])'"
 )
 
 _DELIM_RE_MAP: dict[tuple[str, str], re.Pattern[str]] = {
@@ -166,6 +166,11 @@ def find_fn_body_brace(masked: str, search_start: int, search_end: int | None = 
             angle_depth += 1
         elif ch == ">" and paren_depth == 0 and bracket_depth == 0 and angle_depth > 0:
             angle_depth -= 1
+        elif ch == "{" and paren_depth == 0 and bracket_depth == 0 and angle_depth > 0:
+            # Skip const-generic block expressions like `Foo<{ N < 4 }>` so `<`/`>` inside do not corrupt angle_depth
+            close_brace = find_matching_brace(masked, i)
+            i = close_brace + 1
+            continue
         elif paren_depth == 0 and bracket_depth == 0 and angle_depth == 0:
             if ch == "{":
                 return i
@@ -217,7 +222,10 @@ def glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 
 def matches_any_glob(rel_path: str, globs: tuple[str, ...]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
     for pat in globs:
         rx = _GLOB_CACHE.get(pat)
         if rx is None:
